@@ -31,39 +31,50 @@ def _pa() -> Any:
         ) from exc
 
 
-def _fundamentals_schema(pa: Any) -> Any:
+def _fundamentals_schema(pa: Any, *, include_v2_fields: bool = True) -> Any:
+    fields = [
+        pa.field("cik", pa.string(), nullable=False),
+        pa.field("entity_name", pa.string(), nullable=True),
+        pa.field("symbols", pa.list_(pa.field("element", pa.string())), nullable=False),
+        pa.field("accession_number", pa.string(), nullable=False),
+        pa.field("form", pa.string(), nullable=False),
+        pa.field("is_amendment", pa.bool_(), nullable=False),
+        pa.field("filing_date", pa.date32(), nullable=False),
+        pa.field("report_date", pa.date32(), nullable=False),
+        pa.field("accepted_at", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("fiscal_year", pa.int32(), nullable=False),
+        pa.field("fiscal_period", pa.string(), nullable=False),
+        pa.field("period_kind", pa.string(), nullable=False),
+        pa.field("period_start", pa.date32(), nullable=True),
+        pa.field("period_end", pa.date32(), nullable=False),
+        pa.field("taxonomy", pa.string(), nullable=False),
+        pa.field("reporting_currency", pa.string(), nullable=True),
+        pa.field("revenue", pa.string(), nullable=True),
+        pa.field("gross_profit", pa.string(), nullable=True),
+        pa.field("operating_income", pa.string(), nullable=True),
+        pa.field("net_income", pa.string(), nullable=True),
+        pa.field("ocf", pa.string(), nullable=True),
+        pa.field("capex", pa.string(), nullable=True),
+        pa.field("total_assets", pa.string(), nullable=True),
+        pa.field("total_debt", pa.string(), nullable=True),
+        pa.field("diluted_shares", pa.string(), nullable=True),
+        pa.field("eps_diluted", pa.string(), nullable=True),
+        pa.field("dei_shares_outstanding", pa.string(), nullable=True),
+        pa.field("dei_shares_outstanding_end", pa.date32(), nullable=True),
+        pa.field("source_tags_json", pa.string(), nullable=False),
+    ]
+    if include_v2_fields:
+        fields.extend(
+            [
+                pa.field("cost_of_revenue", pa.string(), nullable=True),
+                pa.field("rnd", pa.string(), nullable=True),
+                pa.field("sbc", pa.string(), nullable=True),
+                pa.field("amortization_of_intangibles", pa.string(), nullable=True),
+                pa.field("cash_and_equivalents", pa.string(), nullable=True),
+            ]
+        )
     return pa.schema(
-        [
-            pa.field("cik", pa.string(), nullable=False),
-            pa.field("entity_name", pa.string(), nullable=True),
-            pa.field("symbols", pa.list_(pa.field("element", pa.string())), nullable=False),
-            pa.field("accession_number", pa.string(), nullable=False),
-            pa.field("form", pa.string(), nullable=False),
-            pa.field("is_amendment", pa.bool_(), nullable=False),
-            pa.field("filing_date", pa.date32(), nullable=False),
-            pa.field("report_date", pa.date32(), nullable=False),
-            pa.field("accepted_at", pa.timestamp("us", tz="UTC"), nullable=False),
-            pa.field("fiscal_year", pa.int32(), nullable=False),
-            pa.field("fiscal_period", pa.string(), nullable=False),
-            pa.field("period_kind", pa.string(), nullable=False),
-            pa.field("period_start", pa.date32(), nullable=True),
-            pa.field("period_end", pa.date32(), nullable=False),
-            pa.field("taxonomy", pa.string(), nullable=False),
-            pa.field("reporting_currency", pa.string(), nullable=True),
-            pa.field("revenue", pa.string(), nullable=True),
-            pa.field("gross_profit", pa.string(), nullable=True),
-            pa.field("operating_income", pa.string(), nullable=True),
-            pa.field("net_income", pa.string(), nullable=True),
-            pa.field("ocf", pa.string(), nullable=True),
-            pa.field("capex", pa.string(), nullable=True),
-            pa.field("total_assets", pa.string(), nullable=True),
-            pa.field("total_debt", pa.string(), nullable=True),
-            pa.field("diluted_shares", pa.string(), nullable=True),
-            pa.field("eps_diluted", pa.string(), nullable=True),
-            pa.field("dei_shares_outstanding", pa.string(), nullable=True),
-            pa.field("dei_shares_outstanding_end", pa.date32(), nullable=True),
-            pa.field("source_tags_json", pa.string(), nullable=False),
-        ],
+        fields,
         metadata={
             b"omd.dataset_schema": BULK_COMPANYFACTS_DATASET_SCHEMA.encode(),
             b"omd.writer_profile": BULK_COMPANYFACTS_WRITER_PROFILE.encode(),
@@ -160,6 +171,11 @@ def write_bulk_companyfacts_dataset(
                 "dei_shares_outstanding": _dec_str(r.dei_shares_outstanding),
                 "dei_shares_outstanding_end": r.dei_shares_outstanding_end,
                 "source_tags_json": r.source_tags_json,
+                "cost_of_revenue": _dec_str(r.cost_of_revenue),
+                "rnd": _dec_str(r.rnd),
+                "sbc": _dec_str(r.sbc),
+                "amortization_of_intangibles": _dec_str(r.amortization_of_intangibles),
+                "cash_and_equivalents": _dec_str(r.cash_and_equivalents),
             }
             for r in projection.fundamental_rows
         ]
@@ -368,9 +384,13 @@ def validate_bulk_companyfacts_dataset(dataset_dir: str | Path) -> dict[str, Any
     pa = _pa()
     pq: Any = importlib.import_module("pyarrow.parquet")
 
-    for filename, expected_schema, count_key in (
-        ("fundamentals.parquet", _fundamentals_schema(pa), "fundamental_row_count"),
-        ("facts.parquet", _facts_schema(pa), "fact_row_count"),
+    for filename, valid_schemas, count_key in (
+        (
+            "fundamentals.parquet",
+            (_fundamentals_schema(pa), _fundamentals_schema(pa, include_v2_fields=False)),
+            "fundamental_row_count",
+        ),
+        ("facts.parquet", (_facts_schema(pa),), "fact_row_count"),
     ):
         path = dest / filename
         if not path.is_file():
@@ -379,7 +399,7 @@ def validate_bulk_companyfacts_dataset(dataset_dir: str | Path) -> dict[str, Any
         if path.stat().st_size != meta.get("bytes") or _sha256_bytes(path) != meta.get("sha256"):
             raise ValueError(f"bulk companyfacts hash or size mismatch for {filename}")
         pf = pq.ParquetFile(path)
-        if not pf.schema_arrow.equals(expected_schema, check_metadata=True):
+        if not any(pf.schema_arrow.equals(s, check_metadata=True) for s in valid_schemas):
             raise ValueError(f"incompatible parquet schema for {filename}")
         if (
             pf.metadata.num_rows != meta.get("rows")

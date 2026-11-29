@@ -30,46 +30,57 @@ def _pa() -> Any:
         ) from exc
 
 
-def _usd_fundamentals_schema(pa: Any) -> Any:
+def _usd_fundamentals_schema(pa: Any, *, include_v2_fields: bool = True) -> Any:
+    fields = [
+        pa.field("cik", pa.string(), nullable=False),
+        pa.field("entity_name", pa.string(), nullable=True),
+        pa.field("symbols", pa.list_(pa.field("element", pa.string())), nullable=False),
+        pa.field("accession_number", pa.string(), nullable=False),
+        pa.field("form", pa.string(), nullable=False),
+        pa.field("is_amendment", pa.bool_(), nullable=False),
+        pa.field("filing_date", pa.date32(), nullable=False),
+        pa.field("report_date", pa.date32(), nullable=False),
+        pa.field("accepted_at", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("fiscal_year", pa.int32(), nullable=False),
+        pa.field("fiscal_period", pa.string(), nullable=False),
+        pa.field("period_kind", pa.string(), nullable=False),
+        pa.field("period_start", pa.date32(), nullable=True),
+        pa.field("period_end", pa.date32(), nullable=False),
+        pa.field("taxonomy", pa.string(), nullable=False),
+        pa.field("original_currency", pa.string(), nullable=True),
+        pa.field("fx_status", pa.string(), nullable=False),
+        pa.field("fx_flow_rate_to_usd", pa.string(), nullable=True),
+        pa.field("fx_flow_source", pa.string(), nullable=True),
+        pa.field("fx_flow_date", pa.date32(), nullable=True),
+        pa.field("fx_bs_rate_to_usd", pa.string(), nullable=True),
+        pa.field("fx_bs_source", pa.string(), nullable=True),
+        pa.field("fx_bs_date", pa.date32(), nullable=True),
+        pa.field("fx_provenance_json", pa.string(), nullable=False),
+        pa.field("revenue_usd", pa.string(), nullable=True),
+        pa.field("gross_profit_usd", pa.string(), nullable=True),
+        pa.field("operating_income_usd", pa.string(), nullable=True),
+        pa.field("net_income_usd", pa.string(), nullable=True),
+        pa.field("ocf_usd", pa.string(), nullable=True),
+        pa.field("capex_usd", pa.string(), nullable=True),
+        pa.field("total_assets_usd", pa.string(), nullable=True),
+        pa.field("total_debt_usd", pa.string(), nullable=True),
+        pa.field("eps_diluted_usd", pa.string(), nullable=True),
+        pa.field("diluted_shares", pa.string(), nullable=True),
+        pa.field("dei_shares_outstanding", pa.string(), nullable=True),
+        pa.field("dei_shares_outstanding_end", pa.date32(), nullable=True),
+    ]
+    if include_v2_fields:
+        fields.extend(
+            [
+                pa.field("cost_of_revenue_usd", pa.string(), nullable=True),
+                pa.field("rnd_usd", pa.string(), nullable=True),
+                pa.field("sbc_usd", pa.string(), nullable=True),
+                pa.field("amortization_of_intangibles_usd", pa.string(), nullable=True),
+                pa.field("cash_and_equivalents_usd", pa.string(), nullable=True),
+            ]
+        )
     return pa.schema(
-        [
-            pa.field("cik", pa.string(), nullable=False),
-            pa.field("entity_name", pa.string(), nullable=True),
-            pa.field("symbols", pa.list_(pa.field("element", pa.string())), nullable=False),
-            pa.field("accession_number", pa.string(), nullable=False),
-            pa.field("form", pa.string(), nullable=False),
-            pa.field("is_amendment", pa.bool_(), nullable=False),
-            pa.field("filing_date", pa.date32(), nullable=False),
-            pa.field("report_date", pa.date32(), nullable=False),
-            pa.field("accepted_at", pa.timestamp("us", tz="UTC"), nullable=False),
-            pa.field("fiscal_year", pa.int32(), nullable=False),
-            pa.field("fiscal_period", pa.string(), nullable=False),
-            pa.field("period_kind", pa.string(), nullable=False),
-            pa.field("period_start", pa.date32(), nullable=True),
-            pa.field("period_end", pa.date32(), nullable=False),
-            pa.field("taxonomy", pa.string(), nullable=False),
-            pa.field("original_currency", pa.string(), nullable=True),
-            pa.field("fx_status", pa.string(), nullable=False),
-            pa.field("fx_flow_rate_to_usd", pa.string(), nullable=True),
-            pa.field("fx_flow_source", pa.string(), nullable=True),
-            pa.field("fx_flow_date", pa.date32(), nullable=True),
-            pa.field("fx_bs_rate_to_usd", pa.string(), nullable=True),
-            pa.field("fx_bs_source", pa.string(), nullable=True),
-            pa.field("fx_bs_date", pa.date32(), nullable=True),
-            pa.field("fx_provenance_json", pa.string(), nullable=False),
-            pa.field("revenue_usd", pa.string(), nullable=True),
-            pa.field("gross_profit_usd", pa.string(), nullable=True),
-            pa.field("operating_income_usd", pa.string(), nullable=True),
-            pa.field("net_income_usd", pa.string(), nullable=True),
-            pa.field("ocf_usd", pa.string(), nullable=True),
-            pa.field("capex_usd", pa.string(), nullable=True),
-            pa.field("total_assets_usd", pa.string(), nullable=True),
-            pa.field("total_debt_usd", pa.string(), nullable=True),
-            pa.field("eps_diluted_usd", pa.string(), nullable=True),
-            pa.field("diluted_shares", pa.string(), nullable=True),
-            pa.field("dei_shares_outstanding", pa.string(), nullable=True),
-            pa.field("dei_shares_outstanding_end", pa.date32(), nullable=True),
-        ],
+        fields,
         metadata={
             b"omd.dataset_schema": BULK_FUNDAMENTALS_USD_DATASET_SCHEMA.encode(),
             b"omd.writer_profile": BULK_FUNDAMENTALS_USD_WRITER_PROFILE.encode(),
@@ -146,6 +157,11 @@ def write_usd_translated_fundamentals_dataset(
                 "diluted_shares": _dec_str(r.diluted_shares),
                 "dei_shares_outstanding": _dec_str(r.dei_shares_outstanding),
                 "dei_shares_outstanding_end": r.dei_shares_outstanding_end,
+                "cost_of_revenue_usd": _dec_str(r.cost_of_revenue_usd),
+                "rnd_usd": _dec_str(r.rnd_usd),
+                "sbc_usd": _dec_str(r.sbc_usd),
+                "amortization_of_intangibles_usd": _dec_str(r.amortization_of_intangibles_usd),
+                "cash_and_equivalents_usd": _dec_str(r.cash_and_equivalents_usd),
             }
             for r in result.rows
         ]
@@ -240,7 +256,11 @@ def validate_usd_translated_fundamentals_dataset(dataset_dir: str | Path) -> dic
     pa = _pa()
     pq: Any = importlib.import_module("pyarrow.parquet")
     pf = pq.ParquetFile(table_path)
-    if not pf.schema_arrow.equals(_usd_fundamentals_schema(pa), check_metadata=True):
+    valid_schemas = (
+        _usd_fundamentals_schema(pa),
+        _usd_fundamentals_schema(pa, include_v2_fields=False),
+    )
+    if not any(pf.schema_arrow.equals(s, check_metadata=True) for s in valid_schemas):
         raise ValueError(f"incompatible parquet schema for {_USD_TABLE_FILENAME}")
     if (
         pf.metadata.num_rows != meta["rows"]

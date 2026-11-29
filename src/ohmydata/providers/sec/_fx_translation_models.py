@@ -344,6 +344,11 @@ class SecUsdTranslatedFundamentalRow:
     diluted_shares: Decimal | None = None
     dei_shares_outstanding: Decimal | None = None
     dei_shares_outstanding_end: date | None = None
+    cost_of_revenue_usd: Decimal | None = None
+    rnd_usd: Decimal | None = None
+    sbc_usd: Decimal | None = None
+    amortization_of_intangibles_usd: Decimal | None = None
+    cash_and_equivalents_usd: Decimal | None = None
 
 
 @dataclass(frozen=True)

@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from types import MappingProxyType
 from typing import Any
 
-_SUPPORTED_NAMESPACES = ("us-gaap", "ifrs-full", "dei")
+from ._bulk_zip_concepts import (
+    _INSTANT_TAGS_BY_NS,
+    _PARSED_TAGS_BY_NS,
+    _SUPPORTED_NAMESPACES,
+    SEC_CANONICAL_IFRS_CONCEPTS,
+    SEC_CANONICAL_IFRS_REVENUE_PRIORITY,
+    SEC_FUNDAMENTAL_CONCEPTS,
+    SEC_MULTI_TAXONOMY_CONCEPTS_VERSION,
+    SecFundamentalMetric,
+)
+
 _CURRENCY_UNIT = re.compile(r"^(?:iso4217:)?([A-Z]{3})$")
 _PER_SHARE_UNIT = re.compile(r"^(?:iso4217:)?([A-Za-z]{3})/shares$", re.IGNORECASE)
 
@@ -21,129 +30,6 @@ class SecBulkArchiveProvenance:
     filename: str
     sha256: str
     bytes: int
-
-
-SEC_MULTI_TAXONOMY_CONCEPTS_VERSION = "sec-multi-taxonomy-fundamentals-v1"
-SEC_CANONICAL_IFRS_REVENUE_PRIORITY = ("Revenue",)
-SEC_CANONICAL_IFRS_CONCEPTS: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        "REVENUE": (
-            "Revenue",
-            "RevenueFromContractsWithCustomers",
-            "RevenueFromSaleOfGoods",
-        ),
-        "GROSS_PROFIT": ("GrossProfit",),
-        "OPERATING_INCOME": ("ProfitLossFromOperatingActivities",),
-        "GAAP_DILUTED_EPS": ("DilutedEarningsLossPerShare",),
-    }
-)
-SEC_FUNDAMENTAL_CONCEPTS: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {
-        "revenue": MappingProxyType(
-            {
-                "us-gaap": (
-                    "Revenues",
-                    "RevenueFromContractWithCustomerExcludingAssessedTax",
-                    "RevenueFromContractWithCustomerIncludingAssessedTax",
-                    "SalesRevenueNet",
-                ),
-                "ifrs-full": (
-                    "Revenue",
-                    "RevenueFromContractsWithCustomers",
-                    "RevenueFromSaleOfGoods",
-                ),
-            }
-        ),
-        "gross_profit": MappingProxyType(
-            {"us-gaap": ("GrossProfit",), "ifrs-full": ("GrossProfit",)}
-        ),
-        "operating_income": MappingProxyType(
-            {
-                "us-gaap": ("OperatingIncomeLoss",),
-                "ifrs-full": ("ProfitLossFromOperatingActivities",),
-            }
-        ),
-        "net_income": MappingProxyType(
-            {
-                "us-gaap": (
-                    "NetIncomeLoss",
-                    "ProfitLoss",
-                    "NetIncomeLossAvailableToCommonStockholdersBasic",
-                ),
-                "ifrs-full": ("ProfitLoss", "ProfitLossAttributableToOwnersOfParent"),
-            }
-        ),
-        "ocf": MappingProxyType(
-            {
-                "us-gaap": (
-                    "NetCashProvidedByUsedInOperatingActivities",
-                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-                ),
-                "ifrs-full": ("CashFlowsFromUsedInOperatingActivities",),
-            }
-        ),
-        "capex": MappingProxyType(
-            {
-                "us-gaap": (
-                    "PaymentsToAcquirePropertyPlantAndEquipment",
-                    "PaymentsToAcquireProductiveAssets",
-                ),
-                "ifrs-full": (
-                    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
-                    "PurchaseOfPropertyPlantAndEquipmentAndIntangibleAssetsClassifiedAsInvestingActivities",
-                ),
-            }
-        ),
-        "total_assets": MappingProxyType({"us-gaap": ("Assets",), "ifrs-full": ("Assets",)}),
-        "total_debt": MappingProxyType(
-            {
-                "us-gaap": (
-                    "DebtAndCapitalLeaseObligations",
-                    "LongTermDebtAndCapitalLeaseObligations",
-                    "LongTermDebt",
-                    "LongTermDebtNoncurrent",
-                    "DebtCurrent",
-                    "ShortTermBorrowings",
-                    "LongTermDebtCurrent",
-                ),
-                "ifrs-full": (
-                    "Borrowings",
-                    "NoncurrentPortionOfNoncurrentBorrowings",
-                    "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
-                ),
-            }
-        ),
-        "diluted_shares": MappingProxyType(
-            {
-                "us-gaap": ("WeightedAverageNumberOfDilutedSharesOutstanding",),
-                "ifrs-full": ("AdjustedWeightedAverageShares", "WeightedAverageShares"),
-            }
-        ),
-        "eps_diluted": MappingProxyType(
-            {
-                "us-gaap": ("EarningsPerShareDiluted",),
-                "ifrs-full": ("DilutedEarningsLossPerShare",),
-            }
-        ),
-        "dei_common_shares_outstanding": MappingProxyType(
-            {"dei": ("EntityCommonStockSharesOutstanding",)}
-        ),
-    }
-)
-
-
-class SecFundamentalMetric(str, Enum):
-    REVENUE = "revenue"
-    GROSS_PROFIT = "gross_profit"
-    OPERATING_INCOME = "operating_income"
-    NET_INCOME = "net_income"
-    OCF = "ocf"
-    CAPEX = "capex"
-    TOTAL_ASSETS = "total_assets"
-    TOTAL_DEBT = "total_debt"
-    DILUTED_SHARES = "diluted_shares"
-    EPS_DILUTED = "eps_diluted"
-    DEI_COMMON_SHARES_OUTSTANDING = "dei_common_shares_outstanding"
 
 
 class SecBulkCikOutcomeStatus(str, Enum):
@@ -224,6 +110,11 @@ class SecBulkFundamentalRow:
     dei_shares_outstanding: Decimal | None = None
     dei_shares_outstanding_end: date | None = None
     source_tags_json: str = "{}"
+    cost_of_revenue: Decimal | None = None
+    rnd: Decimal | None = None
+    sbc: Decimal | None = None
+    amortization_of_intangibles: Decimal | None = None
+    cash_and_equivalents: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -234,31 +125,6 @@ class SecBulkProjectionResult:
     fundamental_rows: tuple[SecBulkFundamentalRow, ...]
     joined_facts: tuple[SecBulkJoinedFact, ...]
     filters: dict[str, Any]
-
-
-_INSTANT_FUNDAMENTAL_METRICS = frozenset(
-    {"total_assets", "total_debt", "dei_common_shares_outstanding"}
-)
-_INSTANT_TAGS_BY_NS: Mapping[str, frozenset[str]] = MappingProxyType(
-    {
-        ns: frozenset(
-            tag
-            for metric in _INSTANT_FUNDAMENTAL_METRICS
-            for tag in SEC_FUNDAMENTAL_CONCEPTS[metric].get(ns, ())
-        )
-        for ns in _SUPPORTED_NAMESPACES
-    }
-)
-_PARSED_TAGS_BY_NS: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        ns: tuple(
-            sorted(
-                {tag for ns_map in SEC_FUNDAMENTAL_CONCEPTS.values() for tag in ns_map.get(ns, ())}
-            )
-        )
-        for ns in _SUPPORTED_NAMESPACES
-    }
-)
 
 
 def _currency_from_unit(unit: str) -> str | None:

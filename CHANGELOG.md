@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.0 — 2026-11-29
+
+### Added
+
+- Add 5 fundamental concepts (`SEC_MULTI_TAXONOMY_CONCEPTS_VERSION = "sec-multi-taxonomy-fundamentals-v2"`)
+  and corresponding columns across `SecBulkFundamentalRow`, `fundamentals.parquet`,
+  `SecUsdTranslatedFundamentalRow`, and `fundamentals_usd.parquet`:
+  `cost_of_revenue(_usd)`, `rnd(_usd)`, `sbc(_usd)`,
+  `amortization_of_intangibles(_usd)` (excluding forward-looking amortization schedule
+  tags), and balance-sheet instant `cash_and_equivalents(_usd)` (preferring
+  `CashCashEquivalentsAndShortTermInvestments` under US-GAAP, including short-term
+  investments when reported under that concept, before `CashAndCashEquivalentsAtCarryingValue`
+  and `Cash`).
+- Add deterministic 10-Q `Q2` (`Q2_6M_YTD - Q1_3M`) and `Q3` (`Q3_9M_YTD - Q2_6M_YTD`)
+  single-quarter derivation across all `_ADDITIVE_FLOW_METRICS` into `period_kind="Q"`
+  rows while keeping direct `60-120` day values as strict priority and enforcing
+  non-amendment cohorts, identical `(namespace, tag, unit, fiscal_year, period_start)`,
+  matching currency, `curr.accepted_at >= prev.accepted_at`, `60-120` day end-date
+  spacing, exact `Decimal` arithmetic, and `source_tags_json` lineage.
+- Derive missing `gross_profit` as `exact_sum((revenue, cost_of_revenue.copy_negate()))`
+  with same-currency enforcement and `source_tags_json` lineage across direct
+  `_build_fundamental_row`, 10-Q `Q2`/`Q3` YTD-derived rows, and `Q4_DERIVED` rows.
+
+### Changed
+
+- Translate new flow metrics (`cost_of_revenue`, `rnd`, `sbc`,
+  `amortization_of_intangibles`) via flow FX (`PERIOD_AVERAGE` when external FX is
+  used) and `cash_and_equivalents` via balance-sheet spot FX (`PERIOD_END_SPOT`).
+- Preserve `sec-bulk-companyfacts-v1` and `sec-bulk-fundamentals-usd-v1` dataset
+  schema identifiers and accept both 29-column legacy `v1` and extended `v1` Parquet
+  schemas in `validate_bulk_companyfacts_dataset`, `load_bulk_fundamental_rows`, and
+  `validate_usd_translated_fundamentals_dataset`.
+- Split SEC bulk concept maps, YTD/Q4/gross-profit derivation, and auto-FX window
+  resolution into `_bulk_zip_concepts.py`, `_bulk_zip_derive.py`, and
+  `_fx_translation_auto.py` while preserving all existing public and internal imports.
+
 ## 0.7.0 — 2026-11-27
 
 ### Added

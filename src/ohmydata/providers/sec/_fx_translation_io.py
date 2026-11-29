@@ -332,6 +332,11 @@ def load_bulk_fundamental_rows(fundamentals_path: Path) -> list[SecBulkFundament
                 dei_shares_outstanding=_opt_dec(rec["dei_shares_outstanding"]),
                 dei_shares_outstanding_end=rec["dei_shares_outstanding_end"],
                 source_tags_json=rec["source_tags_json"],
+                cost_of_revenue=_opt_dec(rec.get("cost_of_revenue")),
+                rnd=_opt_dec(rec.get("rnd")),
+                sbc=_opt_dec(rec.get("sbc")),
+                amortization_of_intangibles=_opt_dec(rec.get("amortization_of_intangibles")),
+                cash_and_equivalents=_opt_dec(rec.get("cash_and_equivalents")),
             )
         )
     return rows

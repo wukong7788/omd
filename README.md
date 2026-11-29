@@ -602,17 +602,32 @@ uv run omd sec financials inspect --root artifacts/sec-financials --cik 00010461
 uv run omd sec financials validate --root artifacts/sec-financials
 ```
 
-Native-currency bulk datasets (`sec-bulk-companyfacts-v1`) remain untouched;
+Native-currency bulk datasets (`sec-bulk-companyfacts-v1`) support both
+29-column legacy v1 tables and extended v1 tables adding `cost_of_revenue`,
+`rnd`, `sbc`, `amortization_of_intangibles`, and `cash_and_equivalents`
+(under US-GAAP, `cash_and_equivalents` prefers
+`CashCashEquivalentsAndShortTermInvestments`, so short-term investments are
+included when reported under that combined concept, falling back to
+`CashAndCashEquivalentsAtCarryingValue` and `Cash`). Missing `gross_profit`
+is deterministically derived as `revenue - cost_of_revenue` when both are
+present in the same reporting currency, and missing 10-Q `Q2`/`Q3` additive
+flow fields are derived from non-amendment `Q2_6M_YTD - Q1_3M` and
+`Q3_9M_YTD - Q2_6M_YTD` cohorts under identical `(namespace, tag, unit,
+fiscal_year, period_start)` and PIT `accepted_at` constraints.
 `project_bulk_companyfacts_zips`, `build_bulk_companyfacts_dataset`, and
 `omd sec financials bulk-project` accept `--workers` / `workers` (`1..64`, default `1`)
 for deterministic multi-process projection with byte-identical Parquet and manifest output.
 Opt-in USD translation (`translate_bulk_fundamentals_to_usd`,
 `translate_bulk_dataset_to_usd`, `omd sec financials translate-usd`, and
 `omd sec financials bulk-project --usd-output ...`) writes
-a separate immutable `sec-bulk-fundamentals-usd-v1` dataset with per-row FX
+a separate immutable `sec-bulk-fundamentals-usd-v1` dataset (compatible with both
+legacy and extended `v1` schemas) with per-row FX
 status (`NATIVE_USD`, `TRANSLATED_FILING_IMPLIED`, `TRANSLATED_EXTERNAL_FX`,
-`MISSING_FX_RATE`, `AMBIGUOUS_FX_RATE`, `MISSING_CURRENCY`), separate flow vs.
-balance-sheet rates, strict PIT bounds (`rate_date <= accepted_at.date()` and
+`MISSING_FX_RATE`, `AMBIGUOUS_FX_RATE`, `MISSING_CURRENCY`), separate flow
+(`PERIOD_AVERAGE` for flow metrics including `cost_of_revenue_usd`, `rnd_usd`,
+`sbc_usd`, `amortization_of_intangibles_usd`) vs. balance-sheet spot
+(`PERIOD_END_SPOT` for `total_assets_usd`, `total_debt_usd`, and
+`cash_and_equivalents_usd`) rates, strict PIT bounds (`rate_date <= accepted_at.date()` and
 `available_at <= accepted_at`), and untranslated share counts. External FX rate
 tables use the `usd_per_unit` convention (`1 unit of <currency> = usd_per_unit USD`);
 when no `--fx-rates` / `fx_table` is supplied and pure-foreign rows need
