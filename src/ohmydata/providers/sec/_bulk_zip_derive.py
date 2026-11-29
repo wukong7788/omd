@@ -84,9 +84,16 @@ def resolve_quarterly_fy_fp(
         return (fy, f"Q{fq}") if fq in {1, 2, 3} else None
     q_facts = duration_window(facts, {"Q1", "Q2", "Q3"}, 60, 120)
     sample = q_facts or facts
-    if not sample or sample[0].fy is None or sample[0].fp not in {"Q1", "Q2", "Q3"}:
+    if not sample:
         return None
-    return sample[0].fy, sample[0].fp
+    fps = {f.fp for f in sample if f.fp is not None}
+    fys = {f.fy for f in sample if f.fy is not None}
+    if len(fps) != 1 or len(fys) != 1:
+        return None
+    fp = next(iter(fps))
+    if fp not in {"Q1", "Q2", "Q3"}:
+        return None
+    return next(iter(fys)), fp
 
 
 def maybe_derive_gross_profit(

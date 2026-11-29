@@ -706,6 +706,105 @@ def test_ytd_subtraction_rejects_accepted_at_inversion_tag_mismatch_unit_and_ame
     assert ifrs_row.cash_and_equivalents == Decimal(400)
 
 
+def test_resolve_quarterly_fy_fp_fails_closed_on_conflicting_tags(tmp_path: Path) -> None:
+    from ohmydata.providers.sec._bulk_zip_derive import resolve_quarterly_fy_fp
+    from ohmydata.providers.sec._companyfacts_models import SecCompanyFactsFact
+
+    # Conflicting fp ("Q1" vs "Q2") or conflicting fy (2024 vs 2025) when accn_period is None
+    f_q1 = SecCompanyFactsFact(
+        tag="AmortizationOfIntangibleAssets",
+        unit="USD",
+        value=Decimal(10),
+        start=date(2025, 1, 1),
+        end=date(2025, 6, 30),
+        fy=2025,
+        fp="Q1",
+        form="10-Q",
+        filed=date(2025, 8, 1),
+        accn="0000123456-25-000002",
+        frame=None,
+    )
+    f_q2 = SecCompanyFactsFact(
+        tag="Revenues",
+        unit="USD",
+        value=Decimal(100),
+        start=date(2025, 1, 1),
+        end=date(2025, 6, 30),
+        fy=2025,
+        fp="Q2",
+        form="10-Q",
+        filed=date(2025, 8, 1),
+        accn="0000123456-25-000002",
+        frame=None,
+    )
+    f_q2_2024 = SecCompanyFactsFact(
+        tag="ResearchAndDevelopmentExpense",
+        unit="USD",
+        value=Decimal(20),
+        start=date(2025, 1, 1),
+        end=date(2025, 6, 30),
+        fy=2024,
+        fp="Q2",
+        form="10-Q",
+        filed=date(2025, 8, 1),
+        accn="0000123456-25-000002",
+        frame=None,
+    )
+    assert resolve_quarterly_fy_fp([f_q1, f_q2], None) is None
+    assert resolve_quarterly_fy_fp([f_q2, f_q2_2024], None) is None
+    assert resolve_quarterly_fy_fp([f_q2], None) == (2025, "Q2")
+
+    # End-to-end: 10-Q with conflicting fp ("Q1" and "Q2") must fail closed (not pick alphabetical first)
+    cik = "0000444444"
+    accn = f"{cik}-25-000002"
+    cf_zip, sub_zip = _write_single_cik_zips(
+        tmp_path,
+        cik=cik,
+        entity_name="Conflicting Focus Corp",
+        tickers=["CONF"],
+        facts={
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "val": 100,
+                                "accn": accn,
+                                "form": "10-Q",
+                                "fy": 2025,
+                                "fp": "Q2",
+                                "start": "2025-04-01",
+                                "end": "2025-06-30",
+                                "filed": "2025-08-01",
+                            }
+                        ]
+                    }
+                },
+                "AmortizationOfIntangibleAssets": {
+                    "units": {
+                        "USD": [
+                            {
+                                "val": 5,
+                                "accn": accn,
+                                "form": "10-Q",
+                                "fy": 2025,
+                                "fp": "Q1",
+                                "start": "2025-04-01",
+                                "end": "2025-06-30",
+                                "filed": "2025-08-01",
+                            }
+                        ]
+                    }
+                },
+            }
+        },
+        filings=[_sub_row(accn, "10-Q", "2025-06-30", "2025-08-01T12:00:00.000Z")],
+        prefix="conf",
+    )
+    proj = project_bulk_companyfacts_zips(cf_zip, sub_zip)
+    assert proj.fundamental_rows == ()
+
+
 def test_fx_translation_flow_vs_spot_for_new_metrics_and_legacy_v1_compat(tmp_path: Path) -> None:
     fx_table = SecFxRateTable.from_observations(
         [

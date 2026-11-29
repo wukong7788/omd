@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.1 — 2026-11-29
+
+### Fixed
+
+- Fail closed in `resolve_quarterly_fy_fp` when `_resolve_filing_periods`
+  leaves a quarterly filing unresolved (`accn_period is None`) and its facts
+  disagree on `fp` or `fy`, instead of falling back to the first fact in tag
+  order.
+
 ## 0.8.0 — 2026-11-29
 
 ### Added
