@@ -1,0 +1,16 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!CHANGELOG.md
+!src/
+!src/ohmydata/
+!src/ohmydata/**
+!deploy/
+!deploy/r10a0/
+!deploy/r10a0/delivery.py
+!deploy/r10a0/estimates.py
+!deploy/r10a0/sync.py
+**/.env*
+**/__pycache__
+**/*.pyc

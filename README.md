@@ -1646,6 +1646,9 @@ before rebuilding existing financial datasets.
 
 ### yfinance (US & Global Market Data, Fundamentals, and Zero-Drift Audit)
 
+For the standalone `us-sync-tool` R10A0 daily-bars publisher on OpenWrt, see
+[the deployment guide](deploy/r10a0/README.md).
+
 Install `ohmydata[yfinance]` to access normalized market data, valuation ratios,
 and financial statements with strict version pinning (`yfinance==1.8.0`):
 
