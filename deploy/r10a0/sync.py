@@ -142,6 +142,8 @@ def validate_bars(bars: pd.DataFrame, sessions: tuple[date, ...]) -> None:
         bars["adj_close"].isna()
         | ~np.isfinite(bars["adj_close"])
         | (bars["adj_close"] <= 0)
+        | bars["volume"].isna()
+        | ~np.isfinite(bars["volume"])
         | (bars["volume"] <= 0)
     )
     if (outside | invalid).any():

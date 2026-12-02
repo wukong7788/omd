@@ -3,12 +3,14 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import subprocess
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
@@ -410,3 +412,251 @@ def test_invalid_analyst_universe_fails_before_use(raw):
 def test_configured_analyst_stock_list():
     assert sync.configured_analyst_symbols(" aapl, msft ") == ("AAPL", "MSFT")
     assert sync.configured_analyst_symbols("") == ()
+
+
+def test_validate_bars_rejects_nan_or_infinite_volume():
+    sessions = (date(2025, 7, 7), date(2025, 7, 8))
+    for bad_volume in (np.nan, np.inf):
+        rows = [
+            {"symbol": symbol, "date": session, "adj_close": 10.5, "volume": 200.0}
+            for symbol in sync.SYMBOLS
+            for session in sessions
+        ]
+        rows[0]["volume"] = bad_volume
+        with pytest.raises(sync.SyncError, match="Unexpected session, adjusted close or volume"):
+            sync.validate_bars(pd.DataFrame(rows), sessions)
+
+
+RUN_OPENWRT_SCRIPT = Path(__file__).resolve().parents[1] / "deploy" / "r10a0" / "run-openwrt.sh"
+FAKE_WEBHOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/test-fake-hook-123"
+
+
+def _write_stub(directory: Path, name: str, body: str) -> Path:
+    path = directory / name
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _setup_openwrt_harness(
+    tmp_path: Path,
+    *,
+    env_text: str,
+    create_state: bool = True,
+    docker_exit: int = 0,
+    docker_output: str = "",
+) -> tuple[Path, Path, Path, dict[str, str]]:
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    (job_dir / ".env").write_text(env_text, encoding="utf-8")
+    if create_state:
+        (job_dir / "state").mkdir()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_dir = tmp_path / "capture"
+    capture_dir.mkdir()
+
+    _write_stub(
+        bin_dir,
+        "docker",
+        f"""
+import json, pathlib, sys
+pathlib.Path({str(capture_dir / "docker_args.json")!r}).write_text(json.dumps(sys.argv[1:]))
+output = {docker_output!r}
+if output:
+    sys.stdout.write(output)
+    if not output.endswith("\\n"):
+        sys.stdout.write("\\n")
+sys.exit({docker_exit})
+""",
+    )
+    _write_stub(
+        bin_dir,
+        "ucode",
+        """
+import json, os, sys
+payload = {
+    "stage": os.environ["NOTIFY_STAGE"],
+    "detail": os.environ["NOTIFY_DETAIL"],
+    "exit": os.environ["NOTIFY_EXIT"],
+    "at": os.environ["NOTIFY_AT"],
+    "epoch": os.environ["NOTIFY_EPOCH"],
+    "secret": os.environ.get("NOTIFY_SIGNING_SECRET", ""),
+}
+sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+""",
+    )
+    _write_stub(
+        bin_dir,
+        "curl",
+        f"""
+import pathlib, shutil, sys
+args = sys.argv[1:]
+capture = pathlib.Path({str(capture_dir)!r})
+(capture / "curl_called").write_text("1")
+(capture / "curl_stdin.txt").write_text(sys.stdin.read())
+for idx, arg in enumerate(args):
+    if arg == "--data-binary" and idx + 1 < len(args):
+        src = args[idx + 1].lstrip("@")
+        shutil.copyfile(src, capture / "curl_payload.json")
+    elif arg == "--output" and idx + 1 < len(args):
+        pathlib.Path(args[idx + 1]).write_text('{{"code": 0}}')
+""",
+    )
+    _write_stub(
+        bin_dir,
+        "jsonfilter",
+        """
+import json, sys
+args = sys.argv[1:]
+data = json.loads(open(args[args.index("-i") + 1], encoding="utf-8").read())
+expr = args[args.index("-e") + 1]
+key = expr.removeprefix("@.")
+if key in data:
+    print(data[key])
+""",
+    )
+
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    return job_dir, capture_dir, bin_dir, env
+
+
+def test_run_openwrt_rejects_relative_dir_and_missing_env(tmp_path):
+    rel = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), "relative/dir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rel.returncode == 2
+    assert "absolute job directory" in rel.stderr
+
+    missing_env_dir = tmp_path / "missing-env"
+    missing_env_dir.mkdir()
+    no_env = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(missing_env_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert no_env.returncode == 2
+    assert "Missing .env" in no_env.stderr
+
+
+def test_run_openwrt_success_omits_fixed_container_name_and_cleans_workdir(tmp_path):
+    job_dir, capture, _, env = _setup_openwrt_harness(
+        tmp_path,
+        env_text=f"FEISHU_NOTIFY_ENABLED=1\nFEISHU_WEBHOOK={FAKE_WEBHOOK}\n",
+        docker_exit=0,
+        docker_output="R2 data is ready for 2025-07-08",
+    )
+    res = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(job_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0
+    assert "R2 data is ready" in res.stdout
+    docker_args = json.loads((capture / "docker_args.json").read_text())
+    assert "--name" not in docker_args
+    assert not (capture / "curl_called").exists()
+    assert not list(job_dir.glob(".run.*"))
+
+
+def test_run_openwrt_missing_state_dir_sends_config_failure_and_cleans_up(tmp_path):
+    job_dir, capture, _, env = _setup_openwrt_harness(
+        tmp_path,
+        env_text=f"FEISHU_NOTIFY_ENABLED=1\nFEISHU_WEBHOOK={FAKE_WEBHOOK}\n",
+        create_state=False,
+    )
+    res = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(job_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 2
+    assert "OpenWrt state directory is missing" in res.stdout
+    payload = json.loads((capture / "curl_payload.json").read_text())
+    assert payload["stage"] == "OpenWrt 本地配置"
+    assert payload["exit"] == "2"
+    assert not list(job_dir.glob(".run.*"))
+
+
+@pytest.mark.parametrize("flag_value", ["0", "0   "])
+def test_run_openwrt_disabled_feishu_suppresses_failure_notification(tmp_path, flag_value):
+    job_dir, capture, _, env = _setup_openwrt_harness(
+        tmp_path,
+        env_text=f"FEISHU_NOTIFY_ENABLED={flag_value}\nFEISHU_WEBHOOK={FAKE_WEBHOOK}\n",
+        docker_exit=7,
+        docker_output="R2 copy failed",
+    )
+    res = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(job_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 7
+    assert not (capture / "curl_called").exists()
+    assert not list(job_dir.glob(".run.*"))
+
+
+def test_run_openwrt_invalid_webhook_preserves_exit_code(tmp_path):
+    job_dir, capture, _, env = _setup_openwrt_harness(
+        tmp_path,
+        env_text="FEISHU_NOTIFY_ENABLED=1\nFEISHU_WEBHOOK=https://example.com/not-feishu\n",
+        docker_exit=9,
+        docker_output="R2 copy failed",
+    )
+    res = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(job_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 9
+    assert "invalid Feishu webhook configuration" in res.stderr
+    assert not (capture / "curl_called").exists()
+
+
+@pytest.mark.parametrize(
+    ("docker_exit", "docker_output", "expected_stage"),
+    [
+        (1, "Price column 'close' contains NaN/null values", "Yahoo 日线校验"),
+        (1, "OMD rejected R10A0 bars: missing SPY", "Yahoo 日线采集或校验"),
+        (
+            1,
+            "R10A0 sync failed: R2 latest session is ahead of the local ready session; check the clock",
+            "OpenWrt 系统时钟校验",
+        ),
+        (1, "R2 copy failed", "Cloudflare R2 读写或发布校验"),
+        (1, "Feishu rejected delivery", "OpenWrt 飞书成功通知"),
+        (125, "", "OpenWrt Docker 启动"),
+    ],
+)
+def test_run_openwrt_classifies_failure_stage(tmp_path, docker_exit, docker_output, expected_stage):
+    job_dir, capture, _, env = _setup_openwrt_harness(
+        tmp_path,
+        env_text=f"FEISHU_NOTIFY_ENABLED=1\nFEISHU_WEBHOOK={FAKE_WEBHOOK}\n",
+        docker_exit=docker_exit,
+        docker_output=docker_output,
+    )
+    res = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(job_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == docker_exit
+    payload = json.loads((capture / "curl_payload.json").read_text())
+    assert payload["stage"] == expected_stage
+    assert payload["exit"] == str(docker_exit)
+    assert not list(job_dir.glob(".run.*"))

@@ -47,12 +47,13 @@ R2 和 `open.feishu.cn`。以下的 `/mnt/data` 代表该磁盘的挂载位置�
    `.env` 留在路由器上。镜像从仓库的锁文件安装运行依赖，构建上下文只包含
    源码和构建所需的项目文件。OpenWrt 通过 `--env-file` 将凭据注入任务。
 
-4. 首次成功后，用路由器的 `crontab -e` 加入以下任务。每小时检查一次，
-   具体交易日和就绪时间由应用按美东时间判断。用
+4. 首次成功后，用路由器的 `crontab -e` 加入以下任务。路由器使用北京时间时，
+   周二至周六 10:01 首跑，11:01 补跑。具体交易日和就绪时间由应用按美东时间判断。
+   当前批次已经发布且飞书已确认时，补跑只核对 R2 指针，不再拉取 Yahoo 或发卡片。用
    `logread -e us-sync-tool` 查看记录。
 
    ```cron
-   10 * * * * sh /mnt/data/us-sync-tool/run-openwrt.sh /mnt/data/us-sync-tool 2>&1 | logger -t us-sync-tool
+   1 10,11 * * 2-6 sh /mnt/data/us-sync-tool/run-openwrt.sh /mnt/data/us-sync-tool 2>&1 | logger -t us-sync-tool
    ```
 
 ## R2 对象和故障恢复
@@ -81,11 +82,15 @@ Parquet DATE。发布前逐个 ETF 检查 Yahoo 的分红和拆股字段及其�
 此输出采用 OMD 日线和行动表结构，接入 FunMoney 的行情与质量文件需要适配。
 
 启用生产端通知时，R2 更新成功后发送飞书卡片。卡片包含美东交易日、覆盖和版本信息。
+`run-openwrt.sh` 在同步进程非零退出时也会发送异常卡片，标明 OpenWrt 阶段和退出码。
+异常卡片由 OpenWrt 宿主机的 `curl`、`ucode` 和 `jsonfilter` 发送，签名机器人还需
+`ucode` 的 `digest` 模块。宿主机发送异常卡片后保留原始任务退出码。
 已确认的通知记录在持久状态目录。
 失败时下次尝试通知当前版本。若飞书收到消息但响应丢失，重试可能收到重复通知，
 可用消息内的版本 ID 辨识。
 
-由 Windows 负责完成通知时，在生产端配置 `FEISHU_NOTIFY_ENABLED=0`。
+由 Windows 负责完成通知时，在生产端配置 `FEISHU_NOTIFY_ENABLED=0`，
+这会同时关闭容器内的成功卡片和 OpenWrt 宿主机 `run-openwrt.sh` 的异常卡片。
 OpenWrt 仍校验并发布 R2 版本，Windows 可在完成本地清洗和 QC 后发送卡片。
 
 ## 分析师一致预期与 PIT
