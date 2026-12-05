@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     import pandas as pd
     import polars as pl
 
+    from ._fundamental_qc_prep import FundamentalQualityCategory
+
     DataFrameInput = pd.DataFrame | pl.DataFrame
 else:
     DataFrameInput = Any
@@ -55,7 +57,7 @@ class QualityFinding:
 
     symbol: str
     date: str
-    category: QualityCategory
+    category: QualityCategory | FundamentalQualityCategory
     severity: QualitySeverity
     message: str
     metrics: MappingProxyType[str, Any] = field(default_factory=lambda: MappingProxyType({}))

@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.9.0 — 2026-12-05
+
+### Added
+
+- Add consumer-agnostic, offline Polars/Pandas fundamental quality control module
+  `ohmydata.tools.fundamental_qc` (re-exported from `ohmydata.tools`):
+  `FundamentalQcReport`, `FundamentalQualityCategory`,
+  `detect_gross_profit_identity_violations`, `detect_shares_eps_mismatch`,
+  `detect_cross_period_scale_jumps`, and `run_fundamental_qc`, emitting
+  structured `QualityFinding` records across native SEC bulk columns and
+  `*_usd` translated columns.
+- Record structured provenance and audit flags inside `SecBulkFundamentalRow.source_tags_json`
+  (`quality_flags`, `revenue.selection_reason`, `revenue.bypassed_candidates`,
+  `rejected_diluted_shares`, and `rejected_dei_common_shares_outstanding`)
+  while preserving `fundamentals.parquet` and `fundamentals_usd.parquet`
+  schemas (`sec-bulk-companyfacts-v1`) and clean-row output unchanged.
+
+### Fixed
+
+- Fix SEC `bulk-project` revenue concept selection (`select_metric_fact` /
+  `select_revenue_fact_with_evidence`) to prefer same-filing, same-currency
+  candidate aliases matching `cost_of_revenue + gross_profit` within 1%
+  (avoiding false `0` or partial sub-item truncation such as `FLS` and `TDC`)
+  and non-zero positive aliases over false `0`, while flagging unresolvable
+  `>= 100x` scale conflicts or `revenue << gross_profit` (`MKSI`) as
+  `REVENUE_IDENTITY_CONFLICT` without silently altering native values.
+- Add PIT-safe share-count and DEI shares outstanding cross-validation
+  (`adjudicate_row_shares`) across `diluted_shares`, `dei_shares_outstanding`,
+  same-filing `net_income / eps_diluted`, and strictly prior
+  `accepted_at < filing.accepted_at` PIT baselines, rejecting `<= 0` /
+  `> 1e13` / scale-falsified outliers (`AXP`, `NAV`, `BTI`, `AJG`, `EIX`) to
+  `None` across both `FY` and `Q4_DERIVED` rows while preserving legitimate
+  pre-spinoff small share counts (`FOX` / `VTRS`).
+
 ## 0.8.2 — 2026-12-05
 
 ### Added

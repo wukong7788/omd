@@ -250,7 +250,7 @@ def select_primary_currency(
     return SecPrimaryCurrencySelection(None, tuple(scope_currencies), "ambiguous_tie")
 
 
-def select_metric_fact(
+def _select_by_precedence(
     metric: str,
     candidates: list[Any],
     *,
@@ -279,6 +279,20 @@ def select_metric_fact(
                 return matched[0]
             return None
     return None
+
+
+def select_metric_fact(
+    metric: str,
+    candidates: list[Any],
+    *,
+    currency: str | None = None,
+) -> Any | None:
+    """Select one unambiguous fact by versioned concept precedence without guessing."""
+    if metric == "revenue":
+        from ._bulk_zip_quality import select_revenue_fact_with_evidence
+
+        return select_revenue_fact_with_evidence(candidates, currency=currency).selected
+    return _select_by_precedence(metric, candidates, currency=currency)
 
 
 def select_dei_shares(

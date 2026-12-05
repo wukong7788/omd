@@ -181,7 +181,7 @@ def make_finding(
     cls: Any,
     symbol: str,
     date_str: str,
-    category: QualityCategory,
+    category: StrEnum,
     severity: QualitySeverity,
     message: str,
     metrics: dict[str, Any],

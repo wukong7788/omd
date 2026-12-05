@@ -33,6 +33,13 @@ from ._bulk_zip_models import (
     summarize_currency,
     summarize_taxonomy,
 )
+from ._bulk_zip_quality import (
+    RevenueSelectionResult,
+    check_revenue_identity,
+    record_revenue_selection_provenance,
+    select_revenue_fact_with_evidence,
+)
+from ._bulk_zip_shares import adjudicate_row_shares, compute_pit_share_baseline
 from ._companyfacts_models import (
     SecCompanyFactsFact,
     SecCompanyFactsFiling,
@@ -54,6 +61,7 @@ def _build_fundamental_row(
     instant_facts: list[SecCompanyFactsFact],
     dei_facts: list[SecCompanyFactsFact],
     currency_selection: SecPrimaryCurrencySelection | None = None,
+    pit_baseline_shares: Decimal | None = None,
 ) -> SecBulkFundamentalRow | None:
     resolved_ccy = currency_selection or select_primary_currency(
         duration_facts + instant_facts,
@@ -61,9 +69,10 @@ def _build_fundamental_row(
     )
     allow_ccy = resolved_ccy.basis != "ambiguous_tie"
     values: dict[str, Decimal | None] = {}
-    provenance: dict[str, dict[str, Any]] = {}
+    provenance: dict[str, Any] = {}
     selected_starts: set[date] = set()
     used_facts: list[SecCompanyFactsFact] = []
+    rev_result: RevenueSelectionResult | None = None
     for metrics, pool, track_start in (
         (_DURATION_FUNDAMENTAL_METRICS, duration_facts, True),
         (_INSTANT_BS_METRICS, instant_facts, False),
@@ -72,17 +81,35 @@ def _build_fundamental_row(
             if not allow_ccy and metric != "diluted_shares":
                 values[metric] = None
                 continue
-            chosen = select_metric_fact(metric, pool, currency=resolved_ccy.selected)
+            if metric == "revenue":
+                rev_result = select_revenue_fact_with_evidence(
+                    pool,
+                    currency=resolved_ccy.selected,
+                )
+                chosen = rev_result.selected
+            else:
+                chosen = select_metric_fact(metric, pool, currency=resolved_ccy.selected)
             values[metric] = chosen.value if chosen is not None else None
             if chosen is not None:
                 used_facts.append(chosen)
                 if track_start and chosen.start is not None:
                     selected_starts.add(chosen.start)
                 provenance[metric] = fact_provenance(chosen)
+    if rev_result is not None:
+        record_revenue_selection_provenance(provenance, rev_result)
+    check_revenue_identity(values, provenance)
     maybe_derive_gross_profit(values, provenance)
     dei_val, dei_end, dei_meta = select_dei_shares(dei_facts)
     if dei_meta is not None:
         provenance["dei_common_shares_outstanding"] = dei_meta
+    dei_val, dei_end = adjudicate_row_shares(
+        values,
+        provenance,
+        dei_val,
+        dei_end,
+        dei_meta,
+        pit_baseline_shares=pit_baseline_shares,
+    )
     if not any(v is not None for v in values.values()) and dei_val is None:
         return None
     if resolved_ccy.alternate_currencies:
@@ -190,6 +217,11 @@ def extract_cik_bulk_records(
         key=lambda a: (submissions.filings[a].accepted_at, a),
     )
     primary_currencies: dict[str, SecPrimaryCurrencySelection] = {}
+    prior_share_records: list[tuple[datetime, Decimal]] = []
+    pit_share_by_accn: dict[str, Decimal | None] = {}
+    fy_dei_decisions: dict[
+        str, tuple[Decimal | None, date | None, dict[str, Any], list[dict[str, Any]]]
+    ] = {}
     for accn in all_accns:
         filing = submissions.filings[accn]
         facts = by_accn_non_dei.get(accn, [])
@@ -213,6 +245,10 @@ def extract_cik_bulk_records(
         dei_facts = by_accn_dei.get(accn, [])
         instant_facts = [f for f in facts if f.start is None]
         accn_period = resolved.get(accn)
+        pit_shares = compute_pit_share_baseline(
+            [val for ts, val in prior_share_records if ts < filing.accepted_at]
+        )
+        pit_share_by_accn[accn] = pit_shares
         if _is_quarterly_form(filing.form):
             q_facts = duration_window(facts, {"Q1", "Q2", "Q3"}, 60, 120)
             fy_fp = resolve_quarterly_fy_fp(facts, accn_period)
@@ -232,9 +268,17 @@ def extract_cik_bulk_records(
                 instant_facts=instant_facts,
                 dei_facts=dei_facts,
                 currency_selection=ccy_sel,
+                pit_baseline_shares=pit_shares,
             )
             if row is not None:
                 fundamental_rows.append(row)
+                accepted_share = (
+                    row.diluted_shares
+                    if row.diluted_shares is not None
+                    else row.dei_shares_outstanding
+                )
+                if accepted_share is not None:
+                    prior_share_records.append((filing.accepted_at, accepted_share))
         elif _is_annual_form(filing.form):
             fy_facts = duration_window(facts, {"FY"}, 300, 430)
             q4_direct_facts = duration_window(facts, {"FY"}, 60, 120)
@@ -258,9 +302,39 @@ def extract_cik_bulk_records(
                 instant_facts=instant_facts,
                 dei_facts=dei_facts,
                 currency_selection=ccy_sel,
+                pit_baseline_shares=pit_shares,
             )
             if fy_row is not None:
                 fundamental_rows.append(fy_row)
+                fy_prov = json.loads(fy_row.source_tags_json)
+                dei_prov: dict[str, Any] = {}
+                if "dei_common_shares_outstanding" in fy_prov:
+                    dei_prov["dei_common_shares_outstanding"] = fy_prov[
+                        "dei_common_shares_outstanding"
+                    ]
+                if "rejected_dei_common_shares_outstanding" in fy_prov:
+                    dei_prov["rejected_dei_common_shares_outstanding"] = fy_prov[
+                        "rejected_dei_common_shares_outstanding"
+                    ]
+                dei_flags = [
+                    qf
+                    for qf in fy_prov.get("quality_flags", ())
+                    if isinstance(qf, dict)
+                    and qf.get("code") in {"DEI_SHARES_REJECTED", "DEI_SHARES_PIT_JUMP_WARNING"}
+                ]
+                fy_dei_decisions[accn] = (
+                    fy_row.dei_shares_outstanding,
+                    fy_row.dei_shares_outstanding_end,
+                    dei_prov,
+                    dei_flags,
+                )
+                accepted_share = (
+                    fy_row.diluted_shares
+                    if fy_row.diluted_shares is not None
+                    else fy_row.dei_shares_outstanding
+                )
+                if accepted_share is not None:
+                    prior_share_records.append((filing.accepted_at, accepted_share))
             if q4_direct_facts:
                 q4_row = _build_fundamental_row(
                     cik=cik,
@@ -273,6 +347,7 @@ def extract_cik_bulk_records(
                     instant_facts=[],
                     dei_facts=[],
                     currency_selection=ccy_sel,
+                    pit_baseline_shares=pit_shares,
                 )
                 if q4_row is not None:
                     fundamental_rows.append(q4_row)
@@ -297,6 +372,8 @@ def extract_cik_bulk_records(
             primary_currencies=primary_currencies,
             start_year=start_year,
             end_year=end_year,
+            pit_share_by_accn=pit_share_by_accn,
+            fy_dei_decisions=fy_dei_decisions,
         )
     )
     row_currencies = {

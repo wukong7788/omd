@@ -19,6 +19,8 @@ from ._bulk_zip_models import (
     summarize_currency,
     summarize_taxonomy,
 )
+from ._bulk_zip_quality import append_quality_flag, check_revenue_identity
+from ._bulk_zip_shares import adjudicate_row_shares
 from ._companyfacts_models import (
     SecCompanyFactsFact,
     SecCompanyFactsFiling,
@@ -98,7 +100,7 @@ def resolve_quarterly_fy_fp(
 
 def maybe_derive_gross_profit(
     values: dict[str, Decimal | None],
-    provenance: dict[str, dict[str, Any]],
+    provenance: dict[str, Any],
 ) -> bool:
     """Derive ``gross_profit = revenue - cost_of_revenue`` when missing and same-currency."""
     if values.get("gross_profit") is not None:
@@ -236,7 +238,7 @@ def enrich_quarterly_ytd_rows(
                     and existing_row.reporting_currency != target_ccy
                 ):
                     continue
-                provenance: dict[str, dict[str, Any]] = json.loads(existing_row.source_tags_json)
+                provenance: dict[str, Any] = json.loads(existing_row.source_tags_json)
                 values: dict[str, Decimal | None] = {
                     m: getattr(existing_row, m) for m in _ADDITIVE_FLOW_METRICS
                 }
@@ -272,6 +274,7 @@ def enrich_quarterly_ytd_rows(
             gp_derived = maybe_derive_gross_profit(values, provenance)
             if not used_facts and not gp_derived:
                 continue
+            check_revenue_identity(values, provenance)
 
             if "currency_selection" not in provenance and (
                 curr_ccy.alternate_currencies or prev_ccy.alternate_currencies
@@ -303,16 +306,7 @@ def enrich_quarterly_ytd_rows(
                     taxonomy=new_tax,
                     reporting_currency=new_ccy,
                     source_tags_json=tags_json,
-                    revenue=values["revenue"],
-                    gross_profit=values["gross_profit"],
-                    cost_of_revenue=values["cost_of_revenue"],
-                    operating_income=values["operating_income"],
-                    net_income=values["net_income"],
-                    ocf=values["ocf"],
-                    capex=values["capex"],
-                    rnd=values["rnd"],
-                    sbc=values["sbc"],
-                    amortization_of_intangibles=values["amortization_of_intangibles"],
+                    **values,
                 )
             else:
                 new_row = SecBulkFundamentalRow(
@@ -332,17 +326,9 @@ def enrich_quarterly_ytd_rows(
                     period_end=curr_filing.report_date,
                     taxonomy=summarize_taxonomy(used_facts),
                     reporting_currency=target_ccy,
+                    dei_shares_outstanding_end=None,
                     source_tags_json=tags_json,
-                    revenue=values["revenue"],
-                    gross_profit=values["gross_profit"],
-                    cost_of_revenue=values["cost_of_revenue"],
-                    operating_income=values["operating_income"],
-                    net_income=values["net_income"],
-                    ocf=values["ocf"],
-                    capex=values["capex"],
-                    rnd=values["rnd"],
-                    sbc=values["sbc"],
-                    amortization_of_intangibles=values["amortization_of_intangibles"],
+                    **values,
                 )
                 row_index[(curr_filing.accession_number, "Q")] = len(result_rows)
                 result_rows.append(new_row)
@@ -359,6 +345,11 @@ def derive_q4_rows(
     primary_currencies: Mapping[str, SecPrimaryCurrencySelection],
     start_year: int | None,
     end_year: int | None,
+    pit_share_by_accn: Mapping[str, Decimal | None] | None = None,
+    fy_dei_decisions: Mapping[
+        str, tuple[Decimal | None, date | None, dict[str, Any], list[dict[str, Any]]]
+    ]
+    | None = None,
 ) -> list[SecBulkFundamentalRow]:
     """Derive exact Q4 additive flow rows from non-amendment FY minus Q3 YTD cohorts."""
     fy_by_year: dict[int, list[tuple[SecCompanyFactsFiling, list[SecCompanyFactsFact]]]] = {}
@@ -401,7 +392,7 @@ def derive_q4_rows(
             continue
         target_ccy = fy_ccy.selected
         values: dict[str, Decimal | None] = {}
-        provenance: dict[str, dict[str, Any]] = {}
+        provenance: dict[str, Any] = {}
         starts: set[date] = set()
         used_facts: list[SecCompanyFactsFact] = []
         for metric in _ADDITIVE_FLOW_METRICS:
@@ -422,6 +413,7 @@ def derive_q4_rows(
                 "fy_accn": fy_filing.accession_number,
                 "q3_accn": q3_filing.accession_number,
             }
+        check_revenue_identity(values, provenance)
         maybe_derive_gross_profit(values, provenance)
         if not any(v is not None for v in values.values()):
             continue
@@ -432,11 +424,29 @@ def derive_q4_rows(
             bs_values[metric] = chosen.value if chosen is not None else None
             if chosen is not None:
                 provenance[metric] = fact_provenance(chosen)
-        dei_val, dei_end, dei_meta = select_dei_shares(
-            by_accn_dei.get(fy_filing.accession_number, [])
-        )
-        if dei_meta is not None:
-            provenance["dei_common_shares_outstanding"] = dei_meta
+        if fy_dei_decisions is not None and fy_filing.accession_number in fy_dei_decisions:
+            dei_val, dei_end, dei_prov, dei_flags = fy_dei_decisions[fy_filing.accession_number]
+            provenance.update(dei_prov)
+            for flag in dei_flags:
+                append_quality_flag(provenance, flag)
+        else:
+            dei_val, dei_end, dei_meta = select_dei_shares(
+                by_accn_dei.get(fy_filing.accession_number, [])
+            )
+            if dei_meta is not None:
+                provenance["dei_common_shares_outstanding"] = dei_meta
+            dei_val, dei_end = adjudicate_row_shares(
+                {
+                    "diluted_shares": None,
+                    "net_income": values.get("net_income"),
+                    "eps_diluted": None,
+                },
+                provenance,
+                dei_val,
+                dei_end,
+                dei_meta,
+                pit_baseline_shares=(pit_share_by_accn or {}).get(fy_filing.accession_number),
+            )
         if fy_ccy.alternate_currencies or q3_ccy.alternate_currencies:
             alts = sorted(set(fy_ccy.alternate_currencies) | set(q3_ccy.alternate_currencies))
             provenance["currency_selection"] = {
@@ -465,19 +475,8 @@ def derive_q4_rows(
                 dei_shares_outstanding=dei_val,
                 dei_shares_outstanding_end=dei_end,
                 source_tags_json=json.dumps(provenance, sort_keys=True, separators=(",", ":")),
-                revenue=values["revenue"],
-                gross_profit=values["gross_profit"],
-                cost_of_revenue=values["cost_of_revenue"],
-                operating_income=values["operating_income"],
-                net_income=values["net_income"],
-                ocf=values["ocf"],
-                capex=values["capex"],
-                rnd=values["rnd"],
-                sbc=values["sbc"],
-                amortization_of_intangibles=values["amortization_of_intangibles"],
-                total_assets=bs_values["total_assets"],
-                total_debt=bs_values["total_debt"],
-                cash_and_equivalents=bs_values["cash_and_equivalents"],
+                **values,
+                **bs_values,
             )
         )
     return derived_rows
