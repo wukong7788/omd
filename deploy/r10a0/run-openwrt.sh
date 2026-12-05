@@ -25,12 +25,15 @@ notify_failure() {
         echo 'OpenWrt failure notification unavailable: invalid Feishu webhook configuration' >&2
         return 1
     fi
+    dataset=$(read_setting OMD_DATASET | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+    [ -n "$dataset" ] || dataset='R10A0'
+    title="OMD $dataset · OpenWrt 日线同步异常"
     stage='OpenWrt 同步任务'
     detail='同步进程异常退出，详见 OpenWrt 系统日志。'
     if grep -Fq "Price column 'close' contains NaN/null values" "$work/run.log"; then
         stage='Yahoo 日线校验'
         detail="Price column 'close' contains NaN/null values"
-    elif grep -Eq 'OMD rejected R10A0 bars|R10A0 session coverage failed|Invalid XNYS snapshot date range' "$work/run.log"; then
+    elif grep -Eq 'OMD rejected .* bars|session coverage failed|Invalid XNYS snapshot date range' "$work/run.log"; then
         stage='Yahoo 日线采集或校验'
         detail='行情缺失、结构或交易日覆盖校验失败。'
     elif grep -Fq 'ahead of the local ready session' "$work/run.log"; then
@@ -52,14 +55,14 @@ notify_failure() {
 
     # Both the config and payload are passed on stdin or through a private temp file.
     # A host-side request also works when Docker fails to start.
-    NOTIFY_STAGE=$stage NOTIFY_DETAIL=$detail NOTIFY_EXIT=$1 \
+    NOTIFY_TITLE=$title NOTIFY_STAGE=$stage NOTIFY_DETAIL=$detail NOTIFY_EXIT=$1 \
         NOTIFY_AT=$(date -u '+%Y-%m-%d %H:%M:%S') NOTIFY_EPOCH=$(date +%s) \
         NOTIFY_SIGNING_SECRET=$(read_setting FEISHU_SECRET) ucode -e '
         let message = {
             msg_type: "interactive",
             card: {
                 schema: "2.0",
-                header: {template: "red", title: {tag: "plain_text", content: "OMD R10A0 · OpenWrt 日线同步异常"}},
+                header: {template: "red", title: {tag: "plain_text", content: getenv("NOTIFY_TITLE")}},
                 body: {elements: [{tag: "markdown", content: sprintf(
                     "**阶段** %s\n**报错** %s\n**OpenWrt 退出码** %s\n**发生时间（UTC）** %s",
                     getenv("NOTIFY_STAGE"), getenv("NOTIFY_DETAIL"), getenv("NOTIFY_EXIT"), getenv("NOTIFY_AT")

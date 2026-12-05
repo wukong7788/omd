@@ -477,6 +477,7 @@ sys.exit({docker_exit})
         """
 import json, os, sys
 payload = {
+    "title": os.environ.get("NOTIFY_TITLE", ""),
     "stage": os.environ["NOTIFY_STAGE"],
     "detail": os.environ["NOTIFY_DETAIL"],
     "exit": os.environ["NOTIFY_EXIT"],
@@ -660,3 +661,183 @@ def test_run_openwrt_classifies_failure_stage(tmp_path, docker_exit, docker_outp
     assert payload["stage"] == expected_stage
     assert payload["exit"] == str(docker_exit)
     assert not list(job_dir.glob(".run.*"))
+
+
+def test_us_dual_snapshot_handles_dbmf_late_listing_zero_volume_and_actions(tmp_path):
+    from ohmydata.providers.yfinance import (
+        US_DUAL_SNAPSHOT_DATASET,
+        YFinanceSnapshotDatasetSpec,
+        parse_yfinance_snapshot_manifest,
+    )
+
+    spec = YFinanceSnapshotDatasetSpec(
+        dataset="us_dual",
+        schema_version=2,
+        symbols=US_DUAL_SNAPSHOT_DATASET.symbols,
+        start_date=date(2019, 5, 7),
+        symbol_start_dates={
+            sym: (date(2019, 5, 8) if sym == "DBMF" else date(2019, 5, 7))
+            for sym in US_DUAL_SNAPSHOT_DATASET.symbols
+        },
+        coverage_policy=US_DUAL_SNAPSHOT_DATASET.coverage_policy,
+        require_positive_volume=False,
+        default_r2_prefix="omd/yfinance/us_dual",
+    )
+
+    def download(symbols, *, group_by="ticker", multi_level_index=True, **kwargs):
+        assert group_by == "ticker"
+        assert multi_level_index is True
+        assert kwargs["start"] == "2019-05-07"
+        assert kwargs["end"] == "2019-05-10"
+        dates = pd.DatetimeIndex(["2019-05-07", "2019-05-08", "2019-05-09"], name="Date")
+        frames = {}
+        for sym in symbols:
+            frame = pd.DataFrame(
+                {
+                    "Open": [10.0, 10.1, 10.2],
+                    "High": [10.5, 10.6, 10.7],
+                    "Low": [9.8, 9.9, 10.0],
+                    "Close": [10.2, 10.3, 10.4],
+                    "Adj Close": [10.0, 10.1, 10.2],
+                    "Volume": [1000, 1100, 1200],
+                    "Dividends": [0.0, 0.0, 0.0],
+                    "Stock Splits": [0.0, 0.0, 0.0],
+                    "Capital Gains": [0.0, 0.0, 0.0],
+                },
+                index=dates,
+            )
+            if sym == "DBMF":
+                frame.loc["2019-05-07", ["Open", "High", "Low", "Close", "Adj Close"]] = np.nan
+                frame.loc[
+                    "2019-05-07", ["Volume", "Dividends", "Stock Splits", "Capital Gains"]
+                ] = np.nan
+                frame.loc["2019-05-09", "Volume"] = 0
+                frame.loc["2019-05-09", "Dividends"] = 0.05
+            elif sym == "PDBC":
+                frame.loc["2019-05-08", "Dividends"] = 1.25
+                frame.loc["2019-05-08", "Capital Gains"] = 0.35
+            elif sym == "BIL":
+                frame.loc["2019-05-07", "Dividends"] = 0.18
+            frames[sym] = frame
+        return pd.concat(frames, axis=1)
+
+    client = YFinanceClient(
+        download_fn=lambda syms, **kw: (
+            sync.download_with_actions(syms, **kw) if False else download(syms, **kw)
+        ),
+        clock=lambda: NOW,
+    )
+    release = sync.write_snapshot(
+        tmp_path,
+        date(2019, 5, 9),
+        client,
+        dataset="us_dual",
+        dataset_spec=spec,
+    )
+
+    parsed = parse_yfinance_snapshot_manifest(
+        release, expected_dataset="us_dual", expected_schema_version=2
+    )
+    assert parsed.symbol_rows is not None
+    assert parsed.symbol_rows["DBMF"] == 2
+    assert parsed.symbol_rows["PDBC"] == 3
+    assert parsed.bar_rows == 15 * 3 + 2
+
+    bars_table = pq.read_table(tmp_path / "daily_bars.parquet")
+    assert bars_table.schema.equals(sync.BAR_SCHEMA)
+    bars_df = bars_table.to_pandas()
+    assert not bars_df.isna().any().any()
+    assert bars_df[bars_df["symbol"] == "DBMF"]["date"].min() == date(2019, 5, 8)
+    assert (bars_df[bars_df["symbol"] == "DBMF"]["volume"] == 0).sum() == 1
+
+    actions_table = pq.read_table(tmp_path / "corporate_actions.parquet")
+    assert actions_table.schema.equals(sync.ACTION_SCHEMA)
+    actions_df = actions_table.to_pandas()
+    assert not actions_df.isna().any().any()
+    assert set(actions_df["action"]) == {"dividend", "capital_gain"}
+    assert set(actions_df["symbol"]) == {"BIL", "DBMF", "PDBC"}
+
+
+def test_us_dual_rejects_pre_listing_bars_and_cross_prefix_pollution(tmp_path, monkeypatch):
+    from ohmydata.providers.yfinance import US_DUAL_SNAPSHOT_DATASET, YFinanceSnapshotDatasetSpec
+
+    spec = YFinanceSnapshotDatasetSpec(
+        dataset="us_dual",
+        schema_version=2,
+        symbols=US_DUAL_SNAPSHOT_DATASET.symbols,
+        start_date=date(2019, 5, 7),
+        symbol_start_dates={
+            sym: (date(2019, 5, 8) if sym == "DBMF" else date(2019, 5, 7))
+            for sym in US_DUAL_SNAPSHOT_DATASET.symbols
+        },
+        coverage_policy=US_DUAL_SNAPSHOT_DATASET.coverage_policy,
+        require_positive_volume=False,
+    )
+    sessions = (date(2019, 5, 7), date(2019, 5, 8))
+    rows = [
+        {"symbol": sym, "date": dt, "adj_close": 10.0, "volume": 100}
+        for sym in spec.symbols
+        for dt in sessions
+    ]
+    with pytest.raises(sync.SyncError, match="Unexpected session"):
+        sync.validate_bars(pd.DataFrame(rows), sessions, dataset_spec=spec)
+
+    monkeypatch.setenv("OMD_DATASET", "us_dual")
+    monkeypatch.setenv("R2_BUCKET", "example-bucket")
+    monkeypatch.setenv(
+        "RCLONE_CONFIG_R2_ENDPOINT", "https://" + "0" * 32 + ".r2.cloudflarestorage.com"
+    )
+    monkeypatch.setenv("RCLONE_CONFIG_R2_ACCESS_KEY_ID", "FAKE_KEY")
+    monkeypatch.setenv("RCLONE_CONFIG_R2_SECRET_ACCESS_KEY", "FAKE_SECRET")
+    for bad_prefix in ("omd/yfinance/r10a0", "r10a0", "omd/yfinance/r10a0/sub"):
+        monkeypatch.setenv("R2_PREFIX", bad_prefix)
+        with pytest.raises(
+            sync.SyncError, match="Refusing to publish dataset 'us_dual' into r10a0"
+        ):
+            sync.configured_services()
+
+    monkeypatch.setenv("R2_PREFIX", "omd/yfinance/us_dual")
+    monkeypatch.setenv("FEISHU_NOTIFY_ENABLED", "0")
+    storage, _ = sync.configured_services()
+    assert storage.dataset == "us_dual"
+    assert storage.schema_version == 2
+
+    # Failure Feishu notification uses OMD US_DUAL title when OMD_DATASET=us_dual
+    job_dir, capture, _, env = _setup_openwrt_harness(
+        tmp_path,
+        env_text=f"OMD_DATASET=us_dual\nFEISHU_NOTIFY_ENABLED=1\nFEISHU_WEBHOOK={FAKE_WEBHOOK}\n",
+        docker_exit=1,
+        docker_output="OMD rejected US_DUAL bars: missing DBMF",
+    )
+    res = subprocess.run(
+        ["sh", str(RUN_OPENWRT_SCRIPT), str(job_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    payload = json.loads((capture / "curl_payload.json").read_text())
+    assert payload["stage"] == "Yahoo 日线采集或校验"
+    assert payload["title"] == "OMD US_DUAL · OpenWrt 日线同步异常"
+
+
+def test_feishu_uses_us_dual_title(monkeypatch):
+    response = Mock(status=200)
+    response.read.return_value = json.dumps({"code": 0}).encode()
+    conn = Mock()
+    conn.getresponse.return_value = response
+    monkeypatch.setattr(delivery.http.client, "HTTPSConnection", Mock(return_value=conn))
+    bot = delivery.Feishu(FAKE_WEBHOOK, "")
+    release = {
+        "dataset": "us_dual",
+        "through_session": DAY.isoformat(),
+        "release_id": "test-release",
+        "release_path": "releases/test-release",
+        "bar_rows": 32,
+        "symbols": ["SPY", "DBMF"],
+        "files": {"corporate_actions.parquet": {"rows": 1}},
+    }
+    bot.send(release, "r2:example-bucket/omd/yfinance/us_dual")
+    payload = json.loads(conn.request.call_args.kwargs["body"])
+    assert payload["card"]["header"]["title"]["content"] == "OMD US_DUAL · 美股日线同步成功"

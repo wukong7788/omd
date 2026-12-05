@@ -296,6 +296,9 @@ an action requires authorization not already provided in the conversation.
   changes, run a self-review against the Review Priorities below (fail-fast
   parameter validation, no silent flag ignores, explicit error propagation, PIT
   safety).
+- Before creating any commit, launch an independent subagent code review against
+  the Review Priorities below (and `.agents/skills/code-review/SKILL.md`) on the
+  staged/working diff, and resolve all required findings before committing.
 - Prefer direct execution or focused subagents for 1–2 module changes; reserve
   `/swarm` for 3+ genuinely independent parallel tracks.
 

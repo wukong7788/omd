@@ -12,9 +12,10 @@ import re
 import subprocess
 import time
 from contextlib import closing
-from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from ohmydata.providers.yfinance import SchemaMismatchError, parse_yfinance_snapshot_manifest
 
 POINTER = "latest.json"
 SCHEMA_VERSION = 1
@@ -25,8 +26,16 @@ class SyncError(RuntimeError):
 
 
 class R2:
-    def __init__(self, remote: str) -> None:
+    def __init__(
+        self,
+        remote: str,
+        *,
+        dataset: str = "r10a0",
+        schema_version: int = SCHEMA_VERSION,
+    ) -> None:
         self.remote = remote
+        self.dataset = dataset
+        self.schema_version = schema_version
         self.env = {
             key: value for key, value in os.environ.items() if not key.startswith("FEISHU_")
         }
@@ -53,19 +62,14 @@ class R2:
         if not files:
             return None
         try:
-            payload = json.loads(self._run("cat", f"{self.remote}/{POINTER}"))
-            session = date.fromisoformat(payload["through_session"]).isoformat()
-            if (
-                payload["schema_version"] != SCHEMA_VERSION
-                or payload["dataset"] != "r10a0"
-                or not re.fullmatch(rf"{session}-[a-f0-9]{{32}}", payload["release_id"])
-                or payload["release_path"] != f"releases/{payload['release_id']}"
-                or type(payload["bar_rows"]) is not int
-                or payload["bar_rows"] <= 0
-                or date.fromisoformat(payload["start_date"]) > date.fromisoformat(session)
-            ):
-                raise ValueError
-        except (ValueError, KeyError, TypeError):
+            raw = self._run("cat", f"{self.remote}/{POINTER}")
+            payload = json.loads(raw)
+            parse_yfinance_snapshot_manifest(
+                payload,
+                expected_dataset=self.dataset,
+                expected_schema_version=self.schema_version,
+            )
+        except (SchemaMismatchError, ValueError, KeyError, TypeError):
             raise SyncError("R2 latest.json is invalid or has an unsupported schema") from None
         return payload
 
@@ -93,6 +97,8 @@ class Feishu:
         self.secret = secret
 
     def send(self, release: dict, remote: str) -> None:
+        dataset = str(release.get("dataset", "r10a0")).strip() or "r10a0"
+        title_tag = f"OMD {dataset.upper()}"
         summary = [
             f"**交易日（美东）** {release['through_session']}",
             f"**覆盖** {len(release['symbols'])} 只 ETF",
@@ -109,7 +115,7 @@ class Feishu:
                 "schema": "2.0",
                 "header": {
                     "template": "green",
-                    "title": {"tag": "plain_text", "content": "OMD R10A0 · 美股日线同步成功"},
+                    "title": {"tag": "plain_text", "content": f"{title_tag} · 美股日线同步成功"},
                 },
                 "body": {
                     "elements": [

@@ -56,6 +56,14 @@ def test_r10a0_universe_specification():
     assert r_off.select_count == 2
 
 
+def test_us_dual_universe_specification():
+    u = get_universe("us_dual")
+    assert u.name == "us_dual"
+    assert len(u.all_symbols) == 16
+    assert set(u.all_symbols) == set(get_universe("r10a0").all_symbols) | {"DBMF", "PDBC", "BIL"}
+    assert u.all_symbols[-3:] == ("DBMF", "PDBC", "BIL")
+
+
 def test_audit_symbol_drift_perfect_match():
     dates = ["2026-01-02", "2026-01-05", "2026-01-06"]
     df = pd.DataFrame(

@@ -209,3 +209,42 @@ class TestCoverageValidation:
             fail_fast=False,
         )
         assert report.is_covered is True
+
+    def test_coverage_reject_unexpected_prestart_and_extra_sessions(self):
+        df = _make_valid_df(symbols=("DBMF",), dates=("2026-01-02", "2026-01-05", "2026-01-06"))
+        expected = ("2026-01-02", "2026-01-05")
+        report = validate_yfinance_daily_bar_coverage(
+            df,
+            ("DBMF",),
+            expected,
+            YFinanceCoveragePolicy.EXPLICIT_COVERAGE_START,
+            coverage_starts={"DBMF": "2026-01-05"},
+            fail_fast=False,
+            reject_unexpected_sessions=True,
+        )
+        assert report.is_covered is False
+        assert report.unexpected_sessions["DBMF"] == (
+            datetime.date(2026, 1, 2),
+            datetime.date(2026, 1, 6),
+        )
+        with pytest.raises(CoverageError, match="unexpected_sessions=1"):
+            validate_yfinance_daily_bar_coverage(
+                df,
+                ("DBMF",),
+                expected,
+                YFinanceCoveragePolicy.EXPLICIT_COVERAGE_START,
+                coverage_starts={"DBMF": "2026-01-05"},
+                fail_fast=True,
+                reject_unexpected_sessions=True,
+            )
+
+    def test_coverage_unknown_coverage_start_fails_fast(self):
+        df = _make_valid_df(symbols=("AAPL",), dates=("2026-01-05",))
+        with pytest.raises(ValueError, match="outside requested symbols"):
+            validate_yfinance_daily_bar_coverage(
+                df,
+                ("AAPL",),
+                ("2026-01-05",),
+                YFinanceCoveragePolicy.EXPLICIT_COVERAGE_START,
+                coverage_starts={"UNKNOWN": "2026-01-05"},
+            )

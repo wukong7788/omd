@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.2 — 2026-12-05
+
+### Added
+
+- Add typed yfinance snapshot dataset and manifest v1/v2 contracts in
+  `ohmydata.providers.yfinance` (`R10A0_SNAPSHOT_DATASET`,
+  `US_DUAL_SNAPSHOT_DATASET`, `YFinanceSnapshotDatasetSpec`,
+  `YFinanceSnapshotFileSpec`, `YFinanceSnapshotManifest`,
+  `get_yfinance_snapshot_dataset`, `parse_yfinance_snapshot_manifest`, and
+  `validate_yfinance_snapshot_coverage`), supporting per-symbol effective
+  start dates (`symbol_start_dates`) and `symbol_rows` verification for
+  late-listed ETFs such as `DBMF` (`2019-05-08`).
+- Add `YFinanceDailyBarsResult.symbol_row_counts()` and
+  `symbol_date_ranges()` read-only helpers, `US_DUAL_UNIVERSE` (16 ETFs:
+  `r10a0` + `DBMF`, `PDBC`, `BIL`) in `ohmydata.tools.universes`, and
+  `reject_unexpected_sessions` / `unexpected_sessions` in
+  `validate_yfinance_daily_bar_coverage`.
+- Parameterize `deploy/r10a0` OpenWrt publisher for multi-dataset R2 delivery
+  (`OMD_DATASET=us_dual` -> `omd/yfinance/us_dual`, `schema_version=2`,
+  `OMD US_DUAL` Feishu notifications, cross-prefix isolation guard, and
+  staggered pre-`11:20` BJT scheduling) while keeping `omd/yfinance/r10a0`
+  (`schema_version=1`) unchanged.
+
 ## 0.8.1 — 2026-11-29
 
 ### Fixed

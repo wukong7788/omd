@@ -20,6 +20,7 @@ from .eod_qc import (
 )
 from .universes import (
     R10A0_UNIVERSE,
+    US_DUAL_UNIVERSE,
     ClusterGroup,
     RegimePool,
     StrategyUniverse,
@@ -28,6 +29,7 @@ from .universes import (
 
 __all__ = [
     "R10A0_UNIVERSE",
+    "US_DUAL_UNIVERSE",
     "ClusterGroup",
     "CorrectionReceipt",
     "CorrectionRecord",

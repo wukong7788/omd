@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
@@ -166,6 +166,17 @@ class YFinanceCoverageReport:
     missing_sessions: MappingProxyType[str, tuple[datetime.date, ...]]
     invalid_sessions: MappingProxyType[str, tuple[datetime.date, ...]]
     unverified_prefix_sessions: MappingProxyType[str, tuple[datetime.date, ...]]
+    unexpected_sessions: MappingProxyType[str, tuple[datetime.date, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+
+def _parse_iso_date(value: datetime.date | str) -> datetime.date:
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    return datetime.date.fromisoformat(str(value).strip())
 
 
 def validate_yfinance_daily_bar_coverage(
@@ -175,28 +186,49 @@ def validate_yfinance_daily_bar_coverage(
     policy: YFinanceCoveragePolicy = YFinanceCoveragePolicy.STRICT_EXPECTED_SESSIONS,
     coverage_starts: dict[str, datetime.date | str] | None = None,
     fail_fast: bool = True,
+    reject_unexpected_sessions: bool = False,
 ) -> YFinanceCoverageReport:
     """Audit coverage of valid daily bars against caller-supplied expected sessions."""
     coverage_starts = coverage_starts or {}
-    expected_dates: list[datetime.date] = []
-    for s in expected_sessions:
-        if isinstance(s, (datetime.date, datetime.datetime)):
-            expected_dates.append(s.date() if isinstance(s, datetime.datetime) else s)
-        else:
-            expected_dates.append(datetime.date.fromisoformat(str(s).strip()))
-    expected_dates.sort()
+    unknown_starts = set(coverage_starts) - set(symbols)
+    if unknown_starts:
+        raise ValueError(
+            f"coverage_starts contains symbols outside requested symbols: {sorted(unknown_starts)}"
+        )
+
+    expected_dates = sorted({_parse_iso_date(s) for s in expected_sessions})
+    if not expected_dates:
+        raise ValueError("expected_sessions cannot be empty")
+    expected_set = set(expected_dates)
+
+    parsed_starts: dict[str, datetime.date] = {}
+    if policy == YFinanceCoveragePolicy.EXPLICIT_COVERAGE_START:
+        for sym, start_raw in coverage_starts.items():
+            parsed = _parse_iso_date(start_raw)
+            if parsed > expected_dates[-1]:
+                raise ValueError(
+                    f"coverage_starts[{sym!r}] ({parsed}) is after last expected session ({expected_dates[-1]})"
+                )
+            parsed_starts[sym] = parsed
 
     missing_symbols: list[str] = []
     missing_sessions_map: dict[str, tuple[datetime.date, ...]] = {}
     invalid_sessions_map: dict[str, tuple[datetime.date, ...]] = {}
     unverified_prefix_map: dict[str, tuple[datetime.date, ...]] = {}
+    unexpected_sessions_map: dict[str, tuple[datetime.date, ...]] = {}
 
     grouped = dict(tuple(df.groupby("symbol"))) if (df is not None and not df.empty) else {}
 
     for sym in symbols:
+        eff_start = parsed_starts.get(sym)
         if sym not in grouped:
             missing_symbols.append(sym)
-            missing_sessions_map[sym] = tuple(expected_dates)
+            sym_expected = (
+                tuple(d for d in expected_dates if d >= eff_start)
+                if eff_start is not None
+                else tuple(expected_dates)
+            )
+            missing_sessions_map[sym] = sym_expected
             continue
 
         sym_df = grouped[sym].set_index("date")
@@ -204,15 +236,16 @@ def validate_yfinance_daily_bar_coverage(
         sym_invalid: list[datetime.date] = []
         sym_unverified_prefix: list[datetime.date] = []
 
-        eff_start = None
-        if policy == YFinanceCoveragePolicy.EXPLICIT_COVERAGE_START and sym in coverage_starts:
-            start_raw = coverage_starts[sym]
-            if isinstance(start_raw, (datetime.date, datetime.datetime)):
-                eff_start = (
-                    start_raw.date() if isinstance(start_raw, datetime.datetime) else start_raw
-                )
-            else:
-                eff_start = datetime.date.fromisoformat(str(start_raw).strip())
+        if reject_unexpected_sessions:
+            unexpected = sorted(
+                {
+                    dt
+                    for dt in sym_df.index
+                    if dt not in expected_set or (eff_start is not None and dt < eff_start)
+                }
+            )
+            if unexpected:
+                unexpected_sessions_map[sym] = tuple(unexpected)
 
         first_valid_bar_date = None
         if policy == YFinanceCoveragePolicy.FROM_FIRST_VALID_BAR:
@@ -257,6 +290,7 @@ def validate_yfinance_daily_bar_coverage(
         len(missing_symbols) == 0
         and len(missing_sessions_map) == 0
         and len(invalid_sessions_map) == 0
+        and len(unexpected_sessions_map) == 0
     )
 
     report = YFinanceCoverageReport(
@@ -266,13 +300,15 @@ def validate_yfinance_daily_bar_coverage(
         missing_sessions=MappingProxyType(missing_sessions_map),
         invalid_sessions=MappingProxyType(invalid_sessions_map),
         unverified_prefix_sessions=MappingProxyType(unverified_prefix_map),
+        unexpected_sessions=MappingProxyType(unexpected_sessions_map),
     )
 
     if fail_fast and not is_covered:
         raise CoverageError(
             f"Coverage validation failed under {policy.value}: "
             f"missing_symbols={len(missing_symbols)} missing_sessions={len(missing_sessions_map)} "
-            f"invalid_sessions={len(invalid_sessions_map)}"
+            f"invalid_sessions={len(invalid_sessions_map)} "
+            f"unexpected_sessions={len(unexpected_sessions_map)}"
         )
 
     return report

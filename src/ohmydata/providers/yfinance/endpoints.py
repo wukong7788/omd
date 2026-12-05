@@ -171,6 +171,27 @@ class YFinanceDailyBarsResult:
         """Return a defensive copy of the normalized daily bars frame."""
         return self.data.copy()
 
+    def symbol_row_counts(self) -> dict[str, int]:
+        """Return observed row count per requested symbol in request order."""
+        counts = (
+            self.data.groupby("symbol", sort=False).size().to_dict() if not self.data.empty else {}
+        )
+        return {sym: int(counts.get(sym, 0)) for sym in self.requested_symbols}
+
+    def symbol_date_ranges(self) -> dict[str, tuple[date, date]]:
+        """Return (min_date, max_date) per returned symbol."""
+        if self.data.empty:
+            return {}
+        ranges: dict[str, tuple[date, date]] = {}
+        for sym, group in self.data.groupby("symbol", sort=False):
+            min_dt = group["date"].min()
+            max_dt = group["date"].max()
+            ranges[str(sym)] = (
+                min_dt.date() if isinstance(min_dt, datetime) else min_dt,
+                max_dt.date() if isinstance(max_dt, datetime) else max_dt,
+            )
+        return ranges
+
 
 def normalize_yfinance_download_df(
     raw_df: pd.DataFrame,

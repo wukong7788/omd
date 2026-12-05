@@ -115,8 +115,34 @@ R10A0_UNIVERSE = StrategyUniverse(
     ),
 )
 
+US_DUAL_UNIVERSE = StrategyUniverse(
+    name="us_dual",
+    description="US dual-strategy (Sub1 R12 + Sub3) 16-ETF pool extending r10a0 with DBMF, PDBC, and BIL",
+    clusters=R10A0_UNIVERSE.clusters,
+    regime_pools=R10A0_UNIVERSE.regime_pools,
+    all_symbols=(
+        "SPY",
+        "QQQ",
+        "IWM",
+        "XLK",
+        "XLF",
+        "XLE",
+        "XLV",
+        "SMH",
+        "USMV",
+        "TLT",
+        "GLD",
+        "SHY",
+        "IEF",
+        "DBMF",
+        "PDBC",
+        "BIL",
+    ),
+)
+
 _REGISTRY: dict[str, StrategyUniverse] = {
     "r10a0": R10A0_UNIVERSE,
+    "us_dual": US_DUAL_UNIVERSE,
 }
 
 
