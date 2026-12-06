@@ -1,154 +1,36 @@
-"""Offline deterministic parser for SEC Form 20-F ADS-to-ordinary-share ratios."""
+"""Offline deterministic parser for SEC Form 20-F/40-F ADS-to-ordinary-share ratios."""
 
 from __future__ import annotations
 
 import html
-import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, localcontext
 from enum import StrEnum
 
+from ._adr_ratio_patterns import (
+    _ANY_ADR_TERM_RE,
+    _ANY_TAG_RE,
+    _BLOCK_TAG_RE,
+    _COVER_TEXT_WINDOW,
+    _CURRENT_TRANSITION_RE,
+    _DIRECT_ORDINARY_SHARE_RE,
+    _DISQUALIFYING_SUFFIX_RE,
+    _HISTORICAL_PREFIX_RE,
+    _INVERSE_ADS_PATTERN,
+    _MAX_ADR_DOCUMENT_BYTES,
+    _MAX_PLAUSIBLE_ADR_RATIO,
+    _MAX_SNIPPET_LEN,
+    _PLURAL_ADS_PATTERN,
+    _SECTION_12B_END_RE,
+    _SECTION_12B_RE,
+    _SENTENCE_BREAK_RE,
+    _SINGLE_ADS_PATTERNS,
+    _WHITESPACE_RE,
+    ADR_RATIO_PARSER_VERSION,
+    _normalize_ratio,
+    _parse_count_token,
+)
 from .adr_metadata import SecShareBasis
-
-_MAX_ADR_DOCUMENT_BYTES = 64 * 1024 * 1024
-_COVER_TEXT_WINDOW = 60_000
-_MAX_SNIPPET_LEN = 220
-_MAX_PLAUSIBLE_ADR_RATIO = Decimal(10_000)
-
-_BLOCK_TAG_RE = re.compile(
-    r"</?(?:p|div|tr|td|th|li|h[1-6]|br|table|section)\b[^>]*>", re.IGNORECASE
-)
-_ANY_TAG_RE = re.compile(r"<[^>]{0,4096}>")
-_WHITESPACE_RE = re.compile(r"\s+")
-
-_ONES_WORDS: dict[str, int] = {
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-    "thirteen": 13,
-    "fourteen": 14,
-    "fifteen": 15,
-    "sixteen": 16,
-    "seventeen": 17,
-    "eighteen": 18,
-    "nineteen": 19,
-}
-_TENS_WORDS: dict[str, int] = {
-    "twenty": 20,
-    "thirty": 30,
-    "forty": 40,
-    "fifty": 50,
-    "sixty": 60,
-    "seventy": 70,
-    "eighty": 80,
-    "ninety": 90,
-}
-_FRACTION_WORDS: dict[str, Decimal] = {
-    "half": Decimal("0.5"),
-    "one-half": Decimal("0.5"),
-    "one half": Decimal("0.5"),
-    "one-quarter": Decimal("0.25"),
-    "one quarter": Decimal("0.25"),
-    "one-fourth": Decimal("0.25"),
-    "one fourth": Decimal("0.25"),
-    "one-fifth": Decimal("0.2"),
-    "one fifth": Decimal("0.2"),
-    "two-fifths": Decimal("0.4"),
-    "two fifths": Decimal("0.4"),
-    "one-eighth": Decimal("0.125"),
-    "one eighth": Decimal("0.125"),
-    "one-tenth": Decimal("0.1"),
-    "one tenth": Decimal("0.1"),
-}
-
-_SUB_HUNDRED_WORDS = (
-    r"(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
-    r"(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?|"
-    r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
-    r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)"
-)
-_COUNT_ATOM = (
-    r"(?:"
-    r"one[- ]half|one[- ]quarter|one[- ]fourth|one[- ]fifth|two[- ]fifths|one[- ]eighth|one[- ]tenth|"
-    rf"(?:(?:one|two|three|four|five|six|seven|eight|nine)\s+hundred(?:\s+(?:and\s+)?{_SUB_HUNDRED_WORDS})?)|"
-    r"(?:(?:one|two|three|four|five|six|seven|eight|nine|ten)\s+thousand)|"
-    rf"{_SUB_HUNDRED_WORDS}|"
-    r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|"
-    r"[0-9]+/[0-9]+"
-    r")"
-)
-_COUNT_TOKEN = rf"(?P<count>{_COUNT_ATOM}(?:\s*\(\s*{_COUNT_ATOM}\s*\))?(?:\s+of\s+(?:a|an|one))?)"
-_ADS_COUNT_TOKEN = rf"(?P<ads_count>{_COUNT_ATOM}(?:\s*\(\s*{_COUNT_ATOM}\s*\))?)"
-
-_SHARE_KIND = (
-    r"(?:"
-    r"(?:(?:Class|Series)\s+[A-Z0-9]+\s+|non-voting\s+|voting\s+|registered\s+|fully\s+paid\s+)*"
-    r"(?:ordinary|common|H|A|B|capital|equity|preferred|preference)\s+shares?"
-    r"|shares?\s+of\s+(?:(?:Class|Series)\s+[A-Z0-9]+\s+)?(?:ordinary|common|capital|preferred|preference)\s+(?:stock|shares?)"
-    r"|common\s+stock"
-    r")"
-)
-_ADS_SINGULAR = r"(?:American\s+Depositary\s+(?:Share|Receipt)s?|ADSs?|ADRs?)"
-
-# Patterns returning (ordinary_shares_per_adr = ord_count)
-_SINGLE_ADS_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        rf"\beach\s+{_ADS_SINGULAR}\b[^.;:\n]{{0,70}}?\brepresent(?:s|ing)\b\s+(?:the\s+right\s+to\s+receive\s+)?{_COUNT_TOKEN}\s+{_SHARE_KIND}",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        rf"{_ADS_SINGULAR}(?:\s*\([^)]{{0,32}}\))?\s*,?\s*(?:\(?\s*each\s+representing\s+|each\s+of\s+which\s+represents\s+){_COUNT_TOKEN}\s+{_SHARE_KIND}",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        rf"\b(?:one|1)\s+{_ADS_SINGULAR}\s*(?:=|equals|to|for(?:\s+every)?|represents?)\s*{_COUNT_TOKEN}\s+{_SHARE_KIND}",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        rf"\bratio\s+of\s+(?:one|1)\s+{_ADS_SINGULAR}\s+(?:to|for(?:\s+every)?)\s+{_COUNT_TOKEN}\s+{_SHARE_KIND}",
-        re.IGNORECASE,
-    ),
-)
-
-# Patterns with explicit ADS count and ordinary count: ratio = ord_count / ads_count
-_PLURAL_ADS_PATTERN = re.compile(
-    rf"\b{_ADS_COUNT_TOKEN}\s+{_ADS_SINGULAR}\s+(?:represent|represents|representing|equal|equals)\s+{_COUNT_TOKEN}\s+{_SHARE_KIND}",
-    re.IGNORECASE,
-)
-
-# Inverse pattern: each ordinary share is represented by <N> ADSs -> ratio = 1 / N
-_INVERSE_ADS_PATTERN = re.compile(
-    rf"\beach\s+{_SHARE_KIND}\s+(?:is\s+represented\s+by|represents)\s+{_ADS_COUNT_TOKEN}\s+{_ADS_SINGULAR}\b",
-    re.IGNORECASE,
-)
-
-_HISTORICAL_PREFIX_RE = re.compile(
-    r"\b(?:prior\s+to|previously|formerly|before\s+(?:the|our|such)|changed\s+from|"
-    r"increased\s+from|reduced\s+from|adjusted\s+from|split\s+from|originally|"
-    r"effective\s+until|prior\s+ratio)\b",
-    re.IGNORECASE,
-)
-_DISQUALIFYING_SUFFIX_RE = re.compile(
-    r"^\s*(?:%|percent\b|of\s+(?:the|our|its)\s+(?:total|issued|outstanding|voting|equity|share))",
-    re.IGNORECASE,
-)
-_SECTION_12B_RE = re.compile(
-    r"Securities\s+registered\s+pursuant\s+to\s+Section\s+12\(b\)", re.IGNORECASE
-)
-_DIRECT_ORDINARY_SHARE_RE = re.compile(
-    r"\b(?:(?:Class\s+[A-Z0-9]+\s+)?(?:ordinary|common)\s+shares?|common\s+stock)\b",
-    re.IGNORECASE,
-)
-_ANY_ADR_TERM_RE = re.compile(r"American\s+Depositary|\bADSs?\b|\bADRs?\b", re.IGNORECASE)
 
 
 class SecAdrRatioStatus(StrEnum):
@@ -223,110 +105,16 @@ def extract_clean_filing_text(raw_document: bytes | str) -> str:
         .replace("\u2011", "-")
         .replace("\u2013", "-")
         .replace("\u2014", "-")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
     )
     return _WHITESPACE_RE.sub(" ", normalized).strip()
 
 
-def _parse_word_int(phrase: str) -> int | None:
-    cleaned = " ".join(phrase.lower().replace("-", " ").split())
-    if cleaned in _ONES_WORDS:
-        return _ONES_WORDS[cleaned]
-    if cleaned in _TENS_WORDS:
-        return _TENS_WORDS[cleaned]
-    tokens = [t for t in cleaned.split() if t != "and"]
-    if not tokens:
-        return None
-    total = 0
-    current = 0
-    for tok in tokens:
-        if tok in _ONES_WORDS:
-            current += _ONES_WORDS[tok]
-        elif tok in _TENS_WORDS:
-            current += _TENS_WORDS[tok]
-        elif tok == "hundred":
-            if current == 0:
-                return None
-            current *= 100
-        elif tok == "thousand":
-            if current == 0:
-                return None
-            total += current * 1000
-            current = 0
-        else:
-            return None
-    val = total + current
-    return val if val > 0 else None
-
-
-def _parse_single_count(atom: str) -> Decimal | None:
-    s = " ".join(atom.strip().lower().split())
-    if not s:
-        return None
-    if s in _FRACTION_WORDS:
-        return _FRACTION_WORDS[s]
-    if "/" in s:
-        parts = s.split("/")
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            return None
-        num, den = int(parts[0]), int(parts[1])
-        if num <= 0 or den <= 0:
-            return None
-        with localcontext() as ctx:
-            ctx.prec = 18
-            val = (Decimal(num) / Decimal(den)).normalize()
-        return val
-    numeric = s.replace(",", "")
-    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", numeric):
-        try:
-            val = Decimal(numeric)
-        except InvalidOperation:
-            return None
-        return val if val.is_finite() and val > 0 else None
-    word_val = _parse_word_int(s)
-    return Decimal(word_val) if word_val is not None else None
-
-
-def _parse_count_token(token: str) -> Decimal | None:
-    cleaned = re.sub(r"\s+of\s+(?:a|an|one)\s*$", "", token.strip(), flags=re.IGNORECASE)
-    paren = re.fullmatch(r"(.+?)\s*\(\s*(.+?)\s*\)", cleaned)
-    if paren is not None:
-        left = _parse_single_count(paren.group(1))
-        right = _parse_single_count(paren.group(2))
-        if left is None or right is None:
-            return None
-        if abs(left - right) > Decimal("1e-6"):
-            return None
-        val = right
-    else:
-        val = _parse_single_count(cleaned)
-    if val is None or not val.is_finite() or val <= 0 or val > _MAX_PLAUSIBLE_ADR_RATIO:
-        return None
-    return val.normalize()
-
-
-def _normalize_ratio(val: Decimal) -> Decimal:
-    text = format(val, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return Decimal(text)
-
-
-_CURRENT_TRANSITION_RE = re.compile(
-    r"\b(?:following|thereafter|currently|presently|since|as\s+of\s+the\s+date)\b"
-    r"|,\s+(?:and\s+)?(?:effective|subsequent\s+to)\b",
-    re.IGNORECASE,
-)
-
-
-_SENTENCE_BREAK_RE = re.compile(
-    r"(?<!\bJan)(?<!\bFeb)(?<!\bMar)(?<!\bApr)(?<!\bAug)(?<!\bSept)"
-    r"(?<!\bSep)(?<!\bOct)(?<!\bNov)(?<!\bDec)(?<!\bU\.S)(?<!\bNo)"
-    r"(?<!\bInc)(?<!\bLtd)(?<!\bCorp)(?<!\bS\.A)(?<!\bCo)\.\s+|;\s+|\n"
-)
-
-
 def _is_historical_match(text: str, start: int) -> bool:
-    prefix = text[max(0, start - 160) : start]
+    prefix = text[max(0, start - 180) : start]
     last_break = None
     for m in _SENTENCE_BREAK_RE.finditer(prefix):
         last_break = m.end()
@@ -353,9 +141,7 @@ def _scan_ratio_candidates(text: str) -> list[tuple[Decimal, str]]:
         for m in pat.finditer(text):
             if _DISQUALIFYING_SUFFIX_RE.search(text[m.end() : m.end() + 48]):
                 continue
-            if "interest in" in m.group(0).lower():
-                continue
-            if _is_historical_match(text, m.start()):
+            if "interest in" in m.group(0).lower() or _is_historical_match(text, m.start()):
                 continue
             ratio = _parse_count_token(m.group("count"))
             if ratio is not None:
@@ -418,10 +204,20 @@ def _evaluate_matches(
     )
 
 
+def _extract_sec12b_window(cover_text: str) -> str | None:
+    sec12b = _SECTION_12B_RE.search(cover_text)
+    if sec12b is None:
+        return None
+    end_match = _SECTION_12B_END_RE.search(cover_text, sec12b.end())
+    end_pos = min(end_match.start(), sec12b.start() + 2500) if end_match else sec12b.start() + 2000
+    return cover_text[sec12b.start() : end_pos]
+
+
 def parse_sec_adr_ratio_from_document(
     raw_document: bytes | str,
     *,
     form: str | None = None,
+    cover_only: bool = False,
 ) -> SecAdrRatioParseResult:
     """Extract an auditable ADS-to-ordinary-share ratio from a SEC 20-F/40-F filing."""
     clean_text = extract_clean_filing_text(raw_document)
@@ -434,34 +230,32 @@ def parse_sec_adr_ratio_from_document(
         )
 
     cover_text = clean_text[:_COVER_TEXT_WINDOW]
-    cover_source = (
-        "sec_20f_cover_12b" if _SECTION_12B_RE.search(cover_text) is not None else "sec_20f_cover"
-    )
+    sec12b_window = _extract_sec12b_window(cover_text)
+    cover_source = "sec_20f_cover_12b" if sec12b_window is not None else "sec_20f_cover"
     cover_res = _evaluate_matches(_scan_ratio_candidates(cover_text), ratio_source=cover_source)
     if cover_res is not None:
         return cover_res
 
-    body_res = _evaluate_matches(
-        _scan_ratio_candidates(clean_text), ratio_source="sec_20f_body_text"
-    )
-    if body_res is not None:
-        return body_res
+    if not cover_only:
+        body_res = _evaluate_matches(
+            _scan_ratio_candidates(clean_text), ratio_source="sec_20f_body_text"
+        )
+        if body_res is not None:
+            return body_res
 
-    sec12b = _SECTION_12B_RE.search(cover_text)
-    if sec12b is not None:
-        sec12b_window = cover_text[sec12b.start() : sec12b.start() + 3000]
-        if (
-            _DIRECT_ORDINARY_SHARE_RE.search(sec12b_window) is not None
-            and _ANY_ADR_TERM_RE.search(cover_text) is None
-        ):
-            return SecAdrRatioParseResult(
-                status=SecAdrRatioStatus.DIRECT_ORDINARY,
-                ordinary_shares_per_adr=Decimal(1),
-                share_basis=SecShareBasis.ORDINARY_SHARES,
-                ratio_source="sec_20f_direct_ordinary_listing",
-                matched_snippet=_clean_snippet(sec12b_window, 0, min(140, len(sec12b_window))),
-                candidate_ratios=(Decimal(1),),
-            )
+    if (
+        sec12b_window is not None
+        and _DIRECT_ORDINARY_SHARE_RE.search(sec12b_window) is not None
+        and _ANY_ADR_TERM_RE.search(sec12b_window) is None
+    ):
+        return SecAdrRatioParseResult(
+            status=SecAdrRatioStatus.DIRECT_ORDINARY,
+            ordinary_shares_per_adr=Decimal(1),
+            share_basis=SecShareBasis.ORDINARY_SHARES,
+            ratio_source="sec_20f_direct_ordinary_listing",
+            matched_snippet=_clean_snippet(sec12b_window, 0, min(140, len(sec12b_window))),
+            candidate_ratios=(Decimal(1),),
+        )
 
     base_form = form.strip().upper().removesuffix("/A") if isinstance(form, str) else ""
     if base_form == "40-F" and _ANY_ADR_TERM_RE.search(cover_text) is None:
@@ -483,6 +277,8 @@ def parse_sec_adr_ratio_from_document(
 
 
 __all__ = [
+    "ADR_RATIO_PARSER_VERSION",
+    "_MAX_ADR_DOCUMENT_BYTES",
     "SecAdrRatioParseResult",
     "SecAdrRatioStatus",
     "extract_clean_filing_text",

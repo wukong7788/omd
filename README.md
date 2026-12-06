@@ -659,8 +659,13 @@ equities trade per ADS, `fetch_sec_adr_ratios_from_submissions_zip` /
 `build_adr_ratios_dataset` (`omd sec financials fetch-adr-ratios`) extract
 auditable PIT ratios (`sec-adr-ratios-v1`, distinguishing `RESOLVED`,
 `DIRECT_ORDINARY`, `AMBIGUOUS`, `UNKNOWN`, and `FETCH_FAILED`) from
-`submissions.zip`-located filing documents with rate limiting, retries, and
-resume caching. `apply_adr_ratios_to_bulk_rows`, `apply_adr_ratios_to_usd_rows`,
+`submissions.zip`-located filing documents with rate limiting, retries
+(including `IncompleteRead` stream retries), `parser_version`-tagged resume
+caching (`sec-adr-ratio-parser-v2`), and bounded cover-prefix fallback on
+oversized filings (`> max_document_bytes`, succeeding only when the cover page
+unambiguously resolves a ratio). Direct ordinary / `New York Registry Shares`
+`20-F` listings are detected strictly inside the Section 12(b) registration
+table. `apply_adr_ratios_to_bulk_rows`, `apply_adr_ratios_to_usd_rows`,
 and `build_adr_adjusted_fundamentals_dataset` (`omd sec financials apply-adr-ratios`
 or `--adr-output` / `--adr-ratios` on `bulk-project` / `translate-usd`) convert
 only share counts (`diluted_shares`, `dei_shares_outstanding`) and per-share EPS

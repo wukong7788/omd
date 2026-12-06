@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -61,7 +62,11 @@ class _BoundedBody:
         if self.deadline is not None and self.clock() > self.deadline:
             self.close()
             raise TransientProviderError("SEC response read deadline exceeded")
-        chunk = self.raw.read() if size is None or size < 0 else self.raw.read(size)
+        try:
+            chunk = self.raw.read() if size is None or size < 0 else self.raw.read(size)
+        except http.client.HTTPException as exc:
+            self.close()
+            raise TransientProviderError("SEC response stream truncated") from exc
         self.observed += len(chunk)
         if self.observed > self.limit:
             try:
@@ -164,6 +169,7 @@ class SecHttpClient:
         *,
         accept: str,
         max_bytes: int | None = None,
+        range_bytes: tuple[int, int] | None = None,
         deadline: float | None = None,
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[str, int], None] | None = None,
@@ -200,9 +206,13 @@ class SecHttpClient:
                 if deadline is not None and self._clock() > deadline:
                     raise TransientProviderError("SEC request deadline exceeded")
                 self._limit()
-                req = Request(
-                    current, headers={"User-Agent": self._ua, "Accept": accept}, method="GET"
-                )
+                headers_req = {"User-Agent": self._ua, "Accept": accept}
+                if range_bytes is not None:
+                    start_b, end_b = range_bytes
+                    if start_b < 0 or end_b < start_b:
+                        raise ValueError("invalid range_bytes")
+                    headers_req["Range"] = f"bytes={start_b}-{end_b}"
+                req = Request(current, headers=headers_req, method="GET")
                 response = self._opener.open(req, timeout=3600)
                 status = int(
                     getattr(
@@ -222,7 +232,8 @@ class SecHttpClient:
                     if redirect_validator is not None:
                         current = validate_sec_url(redirect_validator(current))
                     continue
-                if status != 200:
+                ok_statuses = {200, 206} if range_bytes is not None else {200}
+                if status not in ok_statuses:
                     raise PermanentProviderError(f"SEC HTTP status {status}")
                 headers = response.headers
                 if len(headers.items()) > 128 or any(
@@ -268,7 +279,13 @@ class SecHttpClient:
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 if retry_after is not None and retry_after.isdigit() and int(retry_after) <= 60:
                     delay = float(retry_after)
-            except (TimeoutError, ConnectionError, URLError, OSError) as exc:
+            except (
+                TimeoutError,
+                ConnectionError,
+                URLError,
+                OSError,
+                http.client.HTTPException,
+            ) as exc:
                 last = exc
                 delay = min(60.0, 2.0 ** (attempt - 1))
             else:

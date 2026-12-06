@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.10.1 — 2026-12-06
+
+### Fixed
+
+- Fix SEC Form `20-F` `DIRECT_ORDINARY` (`1:1`) detection in `_adr_ratio_parser`:
+  match standard `"Securities registered or to be registered pursuant to Section 12(b)"`
+  (and `12 (b)` spacing variants), bound the Section 12(b) table segment before Section 12(g) /
+  15(d) / outstanding-share checkboxes so Table of Contents `"American Depositary Shares Not
+  applicable"` or terminated historical ADR notes no longer suppress legitimate direct ordinary /
+  `New York [Registry] Shares` listings (`ASML`, `SPOT`, `STM`, `CHKP`, `DOX`, `ICLR`, `PHG`,
+  `PAGS`), and recognize `"American Depository"` (`o`) alongside `"Depositary"`.
+- Expand deterministic `20-F` ADS ratio extraction for real FPI phrasings including
+  `"shares of the registrant's Common Stock"` (`TM` `10:1`), trailing `"representing <N> ...
+  shares each"` / `"evidenced by ..., and represent <N> shares each"` (`DEO` `4:1`, `TS` `2:1`),
+  and parenthetical alias clauses (`PBR` `2:1`), plus `"change/adjustment ... ratio from <old>
+  to <new>"` historical transition isolation (`TCOM` `1:1`, `EDU` `10:1`, `HIMX` `2:1`, `TAL`
+  `1/3`), while continuing to leave CPO-to-ordinary-share hybrids (`CX`) `UNKNOWN` rather than
+  applying an unsafe multiplier.
+- Harden SEC HTTP / ADR document fetching (`SecHttpClient`, `_adr_ratio_fetch`): classify
+  `http.client.HTTPException` (including `IncompleteRead`) as transient for retries, stream chunked
+  and ranged oversized (`> 64 MiB`) `20-F` covers up to `16 MiB` (`sec-filing-cover-prefix-bytes-v1`)
+  to resolve mega-bank cover ratios (`HSBC` `0001089113-25-000040`) without disabling DoS bounds or
+  silently downgrading unresolved oversize filings, and version `--cache-dir` entries with
+  `ADR_RATIO_PARSER_VERSION` (`sec-adr-ratio-parser-v2`) so upgrades automatically re-evaluate stale
+  cached filings.
+
 ## 0.10.0 — 2026-12-05
 
 ### Added

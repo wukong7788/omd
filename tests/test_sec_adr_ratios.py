@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import zipfile
 from datetime import UTC, date, datetime
@@ -46,6 +47,8 @@ from ohmydata.providers.sec import (
     validate_adr_ratios_dataset,
     write_adr_ratios_dataset,
 )
+from ohmydata.providers.sec._adr_ratio_fetch import fetch_filing_document
+from ohmydata.providers.sec.errors import ResourceLimitError
 from ohmydata.providers.yfinance.fundamentals import (
     YFinanceSymbolFundamentals,
     YFinanceValuationSnapshot,
@@ -1387,3 +1390,443 @@ def test_adr_dataset_cache_snapshot_and_cli_fail_fast(
         ]
     )
     assert rc_bad_t == 2
+
+
+def test_adr_parser_direct_ordinary_and_new_real_adr_patterns() -> None:
+    """Verify 20-F 12(b) direct ordinary detection and real FPI ADR cover/historical phrasings."""
+    # Direct ordinary (1:1): ASML / SPOT / STM / ICLR / PHG / PAGS real shapes
+    asml = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>Ordinary Shares ASML The Nasdaq Stock Market LLC</p>"
+            "<p>Securities registered or to be registered pursuant to Section 12(g) of the Act: None</p>"
+            "<p>Our New York Shares are listed on Nasdaq.</p>"
+        ),
+        form="20-F",
+    )
+    assert asml.status == SecAdrRatioStatus.DIRECT_ORDINARY
+    assert asml.ordinary_shares_per_adr == Decimal(1)
+
+    spot = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered, pursuant to Section 12(b) of the Act</p>"
+            "<p>Ordinary Shares (par value EUR 0.000625) SPOT New York Stock Exchange</p>"
+            "<p>Securities registered or to be registered pursuant to Section 12(g) of the Act: None</p>"
+            "<p>Item 12D. American Depositary Shares Not applicable.</p>"
+        ),
+        form="20-F",
+    )
+    assert spot.status == SecAdrRatioStatus.DIRECT_ORDINARY
+    assert spot.ordinary_shares_per_adr == Decimal(1)
+
+    iclr = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>ORDINARY SHARES, PAR VALUE EUR 0.06 EACH ICLR NASDAQ Global Select Market</p>"
+            "<p>Indicate the number of outstanding shares of each of the issuer's classes of capital stock: 76,567,325</p>"
+            "<p>ICON plc's ADR program was terminated on January 31, 2013.</p>"
+        ),
+        form="20-F",
+    )
+    assert iclr.status == SecAdrRatioStatus.DIRECT_ORDINARY
+    assert iclr.ordinary_shares_per_adr == Decimal(1)
+
+    phg_pags = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12 (b) of the Act.</p>"
+            "<p>Class A common shares, par value US$0.000025 PAGS New York Stock Exchange</p>"
+            "<p>Securities for which there is a reporting obligation pursuant to Section 15 (d) of the Act: None</p>"
+        ),
+        form="20-F/A",
+    )
+    assert phg_pags.status == SecAdrRatioStatus.DIRECT_ORDINARY
+    assert phg_pags.ordinary_shares_per_adr == Decimal(1)
+
+    ny_reg = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>New York Registry Shares PHG New York Stock Exchange</p>"
+            "<p>Securities registered or to be registered pursuant to Section 12(g) of the Act: None</p>"
+        ),
+        form="20-F",
+    )
+    assert ny_reg.status == SecAdrRatioStatus.DIRECT_ORDINARY
+    assert ny_reg.ordinary_shares_per_adr == Decimal(1)
+
+    # Negative: Debt-only Section 12(b) must NOT match trailing checkbox "capital or common stock".
+    debt_only = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>5.50% Senior Notes due 2030 DEBT New York Stock Exchange</p>"
+            "<p>Indicate the number of outstanding shares of each of the issuer's classes of capital or common stock: 100,000,000</p>"
+        ),
+        form="20-F",
+    )
+    assert debt_only.status == SecAdrRatioStatus.UNKNOWN
+
+    # TM, DEO, PBR, TS real ADR patterns
+    tm = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>American Depositary Shares * TM New York Stock Exchange</p>"
+            "<p>* Each American Depositary Share representing ten shares of the registrant\u2019s Common Stock.</p>"
+        ),
+        form="20-F",
+    )
+    assert tm.status == SecAdrRatioStatus.RESOLVED
+    assert tm.ordinary_shares_per_adr == Decimal(10)
+
+    deo = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Diageo ADSs, representing four Diageo ordinary shares each, are listed on the NYSE.</p>"
+        ),
+        form="20-F",
+    )
+    assert deo.status == SecAdrRatioStatus.RESOLVED
+    assert deo.ordinary_shares_per_adr == Decimal(4)
+
+    pbr = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Petrobras American Depositary Shares, or ADSs (evidenced by American Depositary Receipts, "
+            "or ADRs), each representing two Common Shares PBR New York Stock Exchange</p>"
+            "<p>Petrobras American Depositary Shares (as evidenced by American Depositary Receipts), "
+            "each representing two Preferred Shares PBRA New York Stock Exchange</p>"
+        ),
+        form="20-F",
+    )
+    assert pbr.status == SecAdrRatioStatus.RESOLVED
+    assert pbr.ordinary_shares_per_adr == Decimal(2)
+
+    ts = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>\u201cADSs\u201d refers to the American Depositary Shares, which are evidenced by "
+            "American Depositary Receipts, and represent two shares each.</p>"
+        ),
+        form="20-F",
+    )
+    assert ts.status == SecAdrRatioStatus.RESOLVED
+    assert ts.ordinary_shares_per_adr == Decimal(2)
+
+    # HSBC 2024 "Depository" spelling variant (must resolve 5 and never fall through to DIRECT_ORDINARY)
+    hsbc_2024 = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>Ordinary Shares HSBA London Stock Exchange * American Depository Shares, "
+            "each representing 5 Ordinary Shares HSBC New York Stock Exchange</p>"
+            "<p>Securities registered or to be registered pursuant to Section 12(g) of the Act: None</p>"
+        ),
+        form="20-F",
+    )
+    assert hsbc_2024.status == SecAdrRatioStatus.RESOLVED
+    assert hsbc_2024.ordinary_shares_per_adr == Decimal(5)
+
+    hsbc_depository_unknown = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+            "<p>Ordinary Shares XYZ LSE American Depository Shares XYZ NYSE</p>"
+            "<p>Securities registered or to be registered pursuant to Section 12(g) of the Act: None</p>"
+        ),
+        form="20-F",
+    )
+    assert hsbc_depository_unknown.status == SecAdrRatioStatus.UNKNOWN
+
+    # CX (Cemex CPOs): must NOT conflate 10 CPOs with 10 underlying Series A/B ordinary shares.
+    cx = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Ordinary Participation Certificates (CPOs), each CPO representing two Series A shares "
+            "and one Series B share, traded in the form of American Depositary Shares, or ADSs, "
+            "each ADS representing ten CPOs. CX New York Stock Exchange</p>"
+        ),
+        form="20-F",
+    )
+    assert cx.status == SecAdrRatioStatus.UNKNOWN
+
+    # Historical ratio-change clauses (TCOM, EDU, HIMX, TAL)
+    tcom = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>American depositary shares (each representing one ordinary share) TCOM Nasdaq</p>"
+            "<p>Concurrently, we effected a proportionate change in our ADS to ordinary share ratio "
+            "from eight ADSs representing one ordinary share to one ADS representing one ordinary share.</p>"
+        ),
+        form="20-F",
+    )
+    assert tcom.status == SecAdrRatioStatus.RESOLVED
+    assert tcom.ordinary_shares_per_adr == Decimal(1)
+
+    edu = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Effective on April 8, 2022, the ratio of ADSs to our common shares was changed "
+            "from one ADS representing one common share to one ADS representing ten common shares.</p>"
+        ),
+        form="20-F",
+    )
+    assert edu.status == SecAdrRatioStatus.RESOLVED
+    assert edu.ordinary_shares_per_adr == Decimal(10)
+
+    himx = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>ADSs refers to our American depositary shares, each of which represents two ordinary shares.</p>"
+            "<p>And (iii) a change in our ADS ratio from one ADS representing one ordinary share "
+            "to one ADS representing two ordinary shares.</p>"
+        ),
+        form="20-F",
+    )
+    assert himx.status == SecAdrRatioStatus.RESOLVED
+    assert himx.ordinary_shares_per_adr == Decimal(2)
+
+    tal = parse_sec_adr_ratio_from_document(
+        _make_20f_html(
+            "<p>Effective on August 16, 2017, we adjusted the ratio of our ADSs to Class A common shares "
+            "from one ADS representing two Class A common shares to three ADSs representing one Class A common share.</p>"
+        ),
+        form="20-F",
+    )
+    assert tal.status == SecAdrRatioStatus.RESOLVED
+    assert tal.ordinary_shares_per_adr == Decimal("0.333333333333333333")
+
+
+def test_adr_fetch_incomplete_read_oversize_cover_and_cache_version(tmp_path: Path) -> None:
+    """IncompleteRead retries cleanly, stale cache version invalidates, and oversized covers stream."""
+
+    class _StreamTruncResp:
+        def __init__(self, first_chunk: bytes) -> None:
+            self.status = 200
+            self.headers = Message()
+            self.headers["Content-Type"] = "text/html"
+            self._sent = False
+            self._first = first_chunk
+
+        def read(self, size: int | None = None) -> bytes:
+            if not self._sent:
+                self._sent = True
+                return self._first
+            raise http.client.IncompleteRead(b"truncated")
+
+        def close(self) -> None:
+            return None
+
+    class _RangeAwareOpener(_FakeOpener):
+        def open(self, req: Any, timeout: float = 0) -> Any:
+            if req.headers.get("Range") and self.routes.get("range"):
+                item = self.routes["range"].pop(0)
+                self.calls.append(req.full_url + "#range")
+                return item
+            return super().open(req, timeout=timeout)
+
+    cik1 = "0001089113"
+    acc1 = "0001089113-25-000040"
+    doc1 = "hsbc.htm"
+    url1 = "https://www.sec.gov/Archives/edgar/data/1089113/000108911325000040/hsbc.htm"
+    cik2 = "0000937966"
+    acc2 = "0000937966-25-000001"
+    doc2 = "asml.htm"
+    url2 = "https://www.sec.gov/Archives/edgar/data/937966/000093796625000001/asml.htm"
+
+    sub_zip = tmp_path / "submissions.zip"
+    with zipfile.ZipFile(sub_zip, "w") as zf:
+        zf.writestr(
+            f"CIK{cik1}.json",
+            json.dumps(
+                _sub_payload(
+                    cik1,
+                    "HSBC",
+                    ["HSBC"],
+                    [(acc1, "20-F", "2025-02-20", "2024-12-31", doc1, "2025-02-20T12:00:00.000Z")],
+                )
+            ),
+        )
+        zf.writestr(
+            f"CIK{cik2}.json",
+            json.dumps(
+                _sub_payload(
+                    cik2,
+                    "ASML",
+                    ["ASML"],
+                    [(acc2, "20-F", "2025-02-20", "2024-12-31", doc2, "2025-02-20T12:00:00.000Z")],
+                )
+            ),
+        )
+
+    # Seed legacy cache without parser_version -> must invalidate & refetch as DIRECT_ORDINARY.
+    cache_dir = tmp_path / "cache"
+    legacy_path = cache_dir / f"cik={cik2}" / f"{acc2}.json"
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "cik": cik2,
+                "symbols": ["ASML"],
+                "form": "20-F",
+                "accession_number": acc2,
+                "filing_date": "2025-02-20",
+                "period_end": "2024-12-31",
+                "accepted_at": "2025-02-20T12:00:00+00:00",
+                "primary_document": doc2,
+                "document_url": url2,
+                "status": "UNKNOWN",
+                "ordinary_shares_per_adr": None,
+                "share_basis": "UNKNOWN",
+                "ratio_source": None,
+                "candidate_ratios": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    good_hsbc = _make_20f_html(
+        "<p>American Depositary Shares, each representing 5 Ordinary Shares</p>" + ("x" * 70_000)
+    )
+    good_asml = _make_20f_html(
+        "<p>Securities registered or to be registered pursuant to Section 12(b) of the Act:</p>"
+        "<p>Ordinary Shares ASML Nasdaq</p>"
+        "<p>Securities registered or to be registered pursuant to Section 12(g) of the Act: None</p>"
+    )
+    # Force oversize on HSBC: chunked > 96 KiB -> cover prefix resolves cleanly; Content-Length > 96 KiB + Range 206.
+    oversize_body = _make_20f_html(
+        "<p>American Depositary Shares, each representing 5 Ordinary Shares</p>" + (" " * 140_000)
+    )
+    clen_big_resp = _FakeHttpResp(200, b"", "text/html")
+    del clen_big_resp.headers["Content-Length"]
+    clen_big_resp.headers["Content-Length"] = "200000"
+    range_206 = _FakeHttpResp(206, oversize_body[: 96 * 1024], "text/html")
+    range_206.status = 206
+    chunked_big = _FakeHttpResp(200, oversize_body, "text/html")
+    del chunked_big.headers["Content-Length"]
+
+    snap = SnapshotStore(tmp_path / "snaps")
+    opener = _RangeAwareOpener(
+        {
+            url1: [_StreamTruncResp(good_hsbc[:200]), clen_big_resp],
+            "range": [range_206],
+            url2: [_FakeHttpResp(200, good_asml)],
+        }
+    )
+    client = SecHttpClient(
+        "OMDTest/1.0 (test@example.invalid)",
+        opener=opener,
+        limiter=SecRateLimiter(10.0, sleep=lambda _: None),
+        max_attempts=2,
+        sleep=lambda _: None,
+    )
+    res = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=client,
+        ciks=[cik1, cik2],
+        cache_dir=cache_dir,
+        snapshot_store=snap,
+        max_document_bytes=96 * 1024,
+        utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
+    )
+    by_cik = {r.cik: r for r in res.table.iter_records()}
+    assert by_cik[cik1].status == SecAdrRatioStatus.RESOLVED
+    assert by_cik[cik1].ordinary_shares_per_adr == Decimal(5)
+    assert by_cik[cik2].status == SecAdrRatioStatus.DIRECT_ORDINARY
+    assert by_cik[cik2].ordinary_shares_per_adr == Decimal(1)
+    assert json.loads(legacy_path.read_text(encoding="utf-8"))["parser_version"]
+    snap_jsons = [p.read_text(encoding="utf-8") for p in (tmp_path / "snaps").rglob("*.json")]
+    assert any("sec-filing-cover-prefix-bytes-v1" in txt for txt in snap_jsons)
+    assert any("sec-filing-document-bytes-v1" in txt for txt in snap_jsons)
+
+    # Non-dict JSON in cache_dir must safely invalidate rather than raising AttributeError.
+    (cache_dir / f"cik={cik2}" / f"{acc2}.json").write_text('["not-a-dict"]', encoding="utf-8")
+    res_nondict = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=SecHttpClient(
+            "OMDTest/1.0 (test@example.invalid)",
+            opener=_FakeOpener({url2: [_FakeHttpResp(200, good_asml)]}),
+            limiter=SecRateLimiter(10.0, sleep=lambda _: None),
+            max_attempts=1,
+            sleep=lambda _: None,
+        ),
+        ciks=[cik2],
+        cache_dir=cache_dir,
+        utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
+    )
+    assert res_nondict.table.iter_records()[0].status == SecAdrRatioStatus.DIRECT_ORDINARY
+
+    # Chunked oversized stream (no Content-Length) also resolves from cover prefix.
+    res_chunked = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=SecHttpClient(
+            "OMDTest/1.0 (test@example.invalid)",
+            opener=_FakeOpener({url1: [chunked_big]}),
+            limiter=SecRateLimiter(10.0, sleep=lambda _: None),
+            max_attempts=1,
+            sleep=lambda _: None,
+        ),
+        ciks=[cik1],
+        max_document_bytes=96 * 1024,
+        utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
+    )
+    assert res_chunked.table.iter_records()[0].status == SecAdrRatioStatus.RESOLVED
+    assert res_chunked.table.iter_records()[0].ordinary_shares_per_adr == Decimal(5)
+
+    # Oversized Range-206 WITHOUT cover ratio must fail closed as FETCH_FAILED (no cache/snapshot).
+    no_cover_clen = _FakeHttpResp(200, b"", "text/html")
+    del no_cover_clen.headers["Content-Length"]
+    no_cover_clen.headers["Content-Length"] = "200000"
+    no_cover_206 = _FakeHttpResp(
+        206,
+        _make_20f_html("<p>No ratio disclosed in cover</p>" + ("z" * 100_000))[: 96 * 1024],
+        "text/html",
+    )
+    no_cover_206.status = 206
+    neg_cache = tmp_path / "neg-cache"
+    neg_snap_dir = tmp_path / "neg-snaps"
+    opener_206_fail = _RangeAwareOpener({url1: [no_cover_clen], "range": [no_cover_206]})
+    res_206_fail = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=SecHttpClient(
+            "OMDTest/1.0 (test@example.invalid)",
+            opener=opener_206_fail,
+            limiter=SecRateLimiter(10.0, sleep=lambda _: None),
+            max_attempts=1,
+            sleep=lambda _: None,
+        ),
+        ciks=[cik1],
+        cache_dir=neg_cache,
+        snapshot_store=SnapshotStore(neg_snap_dir),
+        max_document_bytes=96 * 1024,
+        utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
+    )
+    assert res_206_fail.table.iter_records()[0].status == SecAdrRatioStatus.FETCH_FAILED
+    assert not any(neg_cache.rglob("*.json"))
+    assert not any(neg_snap_dir.rglob("edgar_adr_filing*"))
+
+    # Direct fetch_filing_document must also reject 206 prefix with ResourceLimitError.
+    no_cover_clen2 = _FakeHttpResp(200, b"", "text/html")
+    del no_cover_clen2.headers["Content-Length"]
+    no_cover_clen2.headers["Content-Length"] = "200000"
+    range_206_b = _FakeHttpResp(206, oversize_body[: 96 * 1024], "text/html")
+    range_206_b.status = 206
+    client_direct_206 = SecHttpClient(
+        "OMDTest/1.0 (test@example.invalid)",
+        opener=_RangeAwareOpener({url1: [no_cover_clen2], "range": [range_206_b]}),
+        limiter=SecRateLimiter(10.0, sleep=lambda _: None),
+        max_attempts=1,
+        sleep=lambda _: None,
+    )
+    with pytest.raises(ResourceLimitError, match="byte limit"):
+        fetch_filing_document(client_direct_206, url1, doc1, 96 * 1024)
+
+    # Oversized document WITHOUT cover ratio must still fail closed as FETCH_FAILED.
+    no_cover_big = _FakeHttpResp(
+        200,
+        _make_20f_html("<p>No ratio disclosed in cover</p>" + ("y" * 150_000)),
+    )
+    opener_fail = _FakeOpener({url1: [no_cover_big]})
+    client_fail = SecHttpClient(
+        "OMDTest/1.0 (test@example.invalid)",
+        opener=opener_fail,
+        limiter=SecRateLimiter(10.0, sleep=lambda _: None),
+        max_attempts=1,
+        sleep=lambda _: None,
+    )
+    res_fail = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=client_fail,
+        ciks=[cik1],
+        max_document_bytes=96 * 1024,
+        utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
+    )
+    assert res_fail.table.iter_records()[0].status == SecAdrRatioStatus.FETCH_FAILED
