@@ -20,6 +20,9 @@ BOOL_CONFIG_KEYS = frozenset(
         "no_filing_implied",
         "no_spot_fallback",
         "no_auto_fx",
+        "all_fpi",
+        "replace_primary_share_columns",
+        "strict_resolved",
     }
 )
 PARSER_VERSIONS = (
@@ -110,6 +113,8 @@ def add_financials_commands(sec_subparsers: Any) -> None:
             "--fx-rates",
             "--date-policy",
             "--flow-method",
+            "--adr-output",
+            "--adr-ratios",
         ),
         int_flags=(
             "--start-year",
@@ -119,7 +124,13 @@ def add_financials_commands(sec_subparsers: Any) -> None:
             "--workers",
             "--max-staleness-days",
         ),
-        bool_flags=("--no-amendments", "--no-filing-implied", "--no-spot-fallback", "--no-auto-fx"),
+        bool_flags=(
+            "--no-amendments",
+            "--no-filing-implied",
+            "--no-spot-fallback",
+            "--no-auto-fx",
+            "--replace-primary-share-columns",
+        ),
     )
     _add_flags(
         fin.add_parser("translate-usd"),
@@ -129,9 +140,16 @@ def add_financials_commands(sec_subparsers: Any) -> None:
             "--fx-rates",
             "--date-policy",
             "--flow-method",
+            "--adr-output",
+            "--adr-ratios",
         ),
         int_flags=("--max-staleness-days",),
-        bool_flags=("--no-filing-implied", "--no-spot-fallback", "--no-auto-fx"),
+        bool_flags=(
+            "--no-filing-implied",
+            "--no-spot-fallback",
+            "--no-auto-fx",
+            "--replace-primary-share-columns",
+        ),
     )
     _add_flags(
         fin.add_parser("fetch-fx-rates"),
@@ -143,6 +161,42 @@ def add_financials_commands(sec_subparsers: Any) -> None:
             "--source",
         ),
         int_flags=("--max-attempts",),
+    )
+    _add_flags(
+        fin.add_parser("fetch-adr-ratios"),
+        (
+            "--submissions-zip",
+            "--output",
+            "--universe-ciks",
+            "--ciks",
+            "--forms",
+            "--acceptance-upper",
+            "--cache-dir",
+            "--snapshot-dir",
+            "--user-agent-file",
+            "--user-agent",
+        ),
+        int_flags=(
+            "--start-year",
+            "--end-year",
+            "--max-attempts",
+            "--max-document-bytes",
+            "--max-entry-bytes",
+            "--max-total-bytes",
+            "--max-history-pages",
+        ),
+        float_flags=("--max-rps",),
+        bool_flags=("--all-fpi", "--no-amendments", "--strict-resolved"),
+    )
+    _add_flags(
+        fin.add_parser("apply-adr-ratios"),
+        (
+            "--bulk-dataset",
+            "--dataset",
+            "--adr-ratios",
+            "--output",
+        ),
+        bool_flags=("--replace-primary-share-columns",),
     )
 
 

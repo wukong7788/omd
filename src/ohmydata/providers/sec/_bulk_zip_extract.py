@@ -39,7 +39,11 @@ from ._bulk_zip_quality import (
     record_revenue_selection_provenance,
     select_revenue_fact_with_evidence,
 )
-from ._bulk_zip_shares import adjudicate_row_shares, compute_pit_share_baseline
+from ._bulk_zip_shares import (
+    adjudicate_row_shares,
+    compute_pit_share_baseline,
+    has_share_error_flags,
+)
 from ._companyfacts_models import (
     SecCompanyFactsFact,
     SecCompanyFactsFiling,
@@ -277,7 +281,9 @@ def extract_cik_bulk_records(
                     if row.diluted_shares is not None
                     else row.dei_shares_outstanding
                 )
-                if accepted_share is not None:
+                if accepted_share is not None and not has_share_error_flags(
+                    json.loads(row.source_tags_json)
+                ):
                     prior_share_records.append((filing.accepted_at, accepted_share))
         elif _is_annual_form(filing.form):
             fy_facts = duration_window(facts, {"FY"}, 300, 430)
@@ -320,7 +326,12 @@ def extract_cik_bulk_records(
                     qf
                     for qf in fy_prov.get("quality_flags", ())
                     if isinstance(qf, dict)
-                    and qf.get("code") in {"DEI_SHARES_REJECTED", "DEI_SHARES_PIT_JUMP_WARNING"}
+                    and qf.get("code")
+                    in {
+                        "DEI_SHARES_REJECTED",
+                        "DEI_SHARES_PIT_JUMP_WARNING",
+                        "DEI_SHARES_ABOVE_2E11_UNVERIFIED",
+                    }
                 ]
                 fy_dei_decisions[accn] = (
                     fy_row.dei_shares_outstanding,
@@ -333,7 +344,7 @@ def extract_cik_bulk_records(
                     if fy_row.diluted_shares is not None
                     else fy_row.dei_shares_outstanding
                 )
-                if accepted_share is not None:
+                if accepted_share is not None and not has_share_error_flags(fy_prov):
                     prior_share_records.append((filing.accepted_at, accepted_share))
             if q4_direct_facts:
                 q4_row = _build_fundamental_row(

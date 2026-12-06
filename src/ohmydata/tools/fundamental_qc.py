@@ -123,7 +123,8 @@ def detect_shares_eps_mismatch(
     *,
     ratio_threshold: float = 100.0,
     dei_implied_ratio_threshold: float = 1000.0,
-    max_plausible_shares: float = 1e13,
+    max_plausible_shares: float = 1e12,
+    uncorroborated_shares_threshold: float = 2e11,
     min_abs_eps: float = 0.05,
     min_abs_net_income: float = 1e5,
     entity_col: str | None = None,
@@ -140,6 +141,12 @@ def detect_shares_eps_mismatch(
     max_s_v = _validate_threshold(
         "max_plausible_shares", max_plausible_shares, min_val=0.0, strict_gt=True
     )
+    tier_s_v = _validate_threshold(
+        "uncorroborated_shares_threshold",
+        uncorroborated_shares_threshold,
+        min_val=0.0,
+        strict_gt=True,
+    )
     eps_v = _validate_threshold("min_abs_eps", min_abs_eps, min_val=0.0, strict_gt=True)
     ni_v = _validate_threshold(
         "min_abs_net_income", min_abs_net_income, min_val=0.0, strict_gt=False
@@ -150,6 +157,7 @@ def detect_shares_eps_mismatch(
         ratio_v,
         dei_v,
         max_s_v,
+        min(tier_s_v, max_s_v),
         eps_v,
         ni_v,
         QualityFinding,
@@ -185,7 +193,8 @@ def run_fundamental_qc(
     gross_profit_scale_ratio: float = 100.0,
     shares_ratio_threshold: float = 100.0,
     dei_implied_ratio_threshold: float = 1000.0,
-    max_plausible_shares: float = 1e13,
+    max_plausible_shares: float = 1e12,
+    uncorroborated_shares_threshold: float = 2e11,
     min_abs_eps: float = 0.05,
     min_abs_net_income: float = 1e5,
     jump_columns: Iterable[str] | None = None,
@@ -211,6 +220,12 @@ def run_fundamental_qc(
     max_s_v = _validate_threshold(
         "max_plausible_shares", max_plausible_shares, min_val=0.0, strict_gt=True
     )
+    tier_s_v = _validate_threshold(
+        "uncorroborated_shares_threshold",
+        uncorroborated_shares_threshold,
+        min_val=0.0,
+        strict_gt=True,
+    )
     eps_v = _validate_threshold("min_abs_eps", min_abs_eps, min_val=0.0, strict_gt=True)
     ni_v = _validate_threshold(
         "min_abs_net_income", min_abs_net_income, min_val=0.0, strict_gt=False
@@ -230,6 +245,7 @@ def run_fundamental_qc(
             s_ratio_v,
             dei_v,
             max_s_v,
+            min(tier_s_v, max_s_v),
             eps_v,
             ni_v,
             QualityFinding,

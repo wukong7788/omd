@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from ._cli_financials_args import parse_ciks, parse_str_list, parse_utc_iso
+from .adr_conversion import build_adr_adjusted_fundamentals_dataset
+from .adr_ratios import load_adr_ratio_table
 from .batch import ensure_safe_output_root
 from .bulk_zip import (
     DEFAULT_BULK_FORMS,
@@ -140,6 +142,29 @@ def run_bulk_project(
         if has_usd_flag:
             raise ValueError("USD translation flags require --usd-output")
 
+    adr_output = getattr(args, "adr_output", None)
+    adr_ratios = getattr(args, "adr_ratios", None)
+    replace_primary = bool(getattr(args, "replace_primary_share_columns", False))
+    adr_opts: dict[str, Any] = {}
+    if adr_output is not None:
+        if not isinstance(adr_output, str) or not adr_output.strip():
+            raise ValueError("--adr-output cannot be empty")
+        if not adr_ratios:
+            raise ValueError("--adr-ratios is required when --adr-output is specified")
+        adr_resolved = Path(adr_output).expanduser().resolve()
+        if adr_resolved == Path(output_dir).expanduser().resolve():
+            raise ValueError("--adr-output must differ from --output")
+        if usd_output is not None and adr_resolved == Path(usd_output).expanduser().resolve():
+            raise ValueError("--adr-output must differ from --usd-output")
+        ensure_safe_output_root(adr_output)
+        adr_opts = {
+            "adr_output_dir": adr_output,
+            "adr_ratios": adr_ratios,
+            "replace_primary_share_columns": replace_primary,
+        }
+    elif adr_ratios is not None or replace_primary:
+        raise ValueError("ADR conversion flags require --adr-output")
+
     raw_ciks, universe_ciks = getattr(args, "ciks", None), getattr(args, "universe_ciks", None)
     ciks = parse_ciks(raw_ciks, universe_ciks) if (raw_ciks or universe_ciks) else None
     forms_list = parse_str_list(getattr(args, "forms", None))
@@ -176,11 +201,14 @@ def run_bulk_project(
         workers=workers,
         usd_output_dir=usd_output,
         **usd_opts,
+        **adr_opts,
     )
     payload.update(manifest)
     payload.update({"root": str(output_dir), "output": str(output_dir), "status": "completed"})
     if usd_output is not None:
         payload["usd_output"] = str(usd_output)
+    if adr_output is not None:
+        payload["adr_output"] = str(adr_output)
     log_progress(
         f"bulk-project completed: total_ciks={manifest.get('counts', {}).get('total_ciks', 0)}",
         quiet,
@@ -199,6 +227,24 @@ def run_translate_usd(
         raise ValueError("--bulk-dataset is required for translate-usd")
     output_dir = _resolve_output_path(args, "translate-usd")
     ensure_safe_output_root(output_dir)
+    adr_output = getattr(args, "adr_output", None)
+    adr_ratios = getattr(args, "adr_ratios", None)
+    replace_primary = bool(getattr(args, "replace_primary_share_columns", False))
+    resolved_adr_table = None
+    if adr_output is not None:
+        if not isinstance(adr_output, str) or not adr_output.strip():
+            raise ValueError("--adr-output cannot be empty")
+        if not adr_ratios:
+            raise ValueError("--adr-ratios is required when --adr-output is specified")
+        adr_resolved = Path(adr_output).expanduser().resolve()
+        if adr_resolved == Path(output_dir).expanduser().resolve():
+            raise ValueError("--adr-output must differ from --output")
+        if adr_resolved == Path(bulk_dataset).expanduser().resolve():
+            raise ValueError("--adr-output must differ from --bulk-dataset")
+        ensure_safe_output_root(adr_output)
+        resolved_adr_table = load_adr_ratio_table(adr_ratios)
+    elif adr_ratios is not None or replace_primary:
+        raise ValueError("ADR conversion flags require --adr-output")
     usd_opts = _parse_usd_options(args)
 
     quiet = getattr(args, "quiet", False)
@@ -211,6 +257,16 @@ def run_translate_usd(
     )
     payload.update(manifest)
     payload.update({"root": str(output_dir), "output": str(output_dir), "status": "completed"})
+    if adr_output is not None:
+        assert resolved_adr_table is not None
+        adr_manifest = build_adr_adjusted_fundamentals_dataset(
+            output_dir,
+            adr_output,
+            adr_ratios=resolved_adr_table,
+            replace_primary_share_columns=replace_primary,
+        )
+        payload["adr_dataset"] = adr_manifest
+        payload["adr_output"] = str(adr_output)
     log_progress(
         f"translate-usd completed: total_rows={manifest.get('counts', {}).get('total_rows', 0)}",
         quiet,

@@ -175,13 +175,16 @@ class SecHttpClient:
         current = validate_sec_url(url)
         if redirect_validator is not None:
             current = validate_sec_url(redirect_validator(current))
+        accept_low = accept.lower()
         allowed = (
             {"application/zip", "application/octet-stream"}
-            if "zip" in accept.lower()
+            if "zip" in accept_low
             else {"application/xml", "text/xml", "application/octet-stream"}
-            if "xml" in accept.lower()
+            if "xml" in accept_low
             else {"text/html", "application/xhtml+xml"}
-            if accept.lower() == "text/html"
+            if accept_low == "text/html"
+            else {"text/plain", "text/html", "application/xhtml+xml"}
+            if accept_low == "text/plain"
             else {"application/json"}
         )
         total_delay = 0.0

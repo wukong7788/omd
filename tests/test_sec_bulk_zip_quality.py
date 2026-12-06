@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,6 +13,7 @@ from ohmydata.providers.sec import (
     project_bulk_companyfacts_zips,
     validate_bulk_companyfacts_dataset,
 )
+from ohmydata.providers.sec._bulk_zip_shares import adjudicate_row_shares
 
 
 def _sub_row(
@@ -1451,3 +1452,370 @@ def test_revenue_currency_parity_and_ytd_recheck_deduplicates_conflict(tmp_path:
     ]
     assert len(rev_conflicts) == 1
     assert rev_conflicts[0]["expected_revenue"] == "526000000"
+
+
+def test_lu_1000x_pit_share_jump_above_2e11_rejected_and_isolated_from_future(
+    tmp_path: Path,
+) -> None:
+    # Real LU (CIK 0001816007, 20-F) pattern:
+    # 2021-03-11: dei = 1,231,150,560 (~1.23B)
+    # 2022-05-02: diluted = 1,359,751,776,000 (~1.36T, eps=None, dei=None) -> 1104x jump > 2e11
+    # 2023-04-07: diluted = 1,147,368,000, dei = 1,145,993,969 (~1.15B)
+    cik = "0001816007"
+    acc20 = f"{cik}-21-000001"
+    acc21 = f"{cik}-22-000001"
+    acc22 = f"{cik}-23-000001"
+    facts = {
+        "ifrs-full": {
+            "Revenue": {
+                "units": {
+                    "CNY": [
+                        _d(
+                            52_046_000_000,
+                            acc20,
+                            "20-F",
+                            2020,
+                            "FY",
+                            "2020-01-01",
+                            "2020-12-31",
+                            "2021-03-11",
+                        ),
+                        _d(
+                            61_835_000_000,
+                            acc21,
+                            "20-F",
+                            2021,
+                            "FY",
+                            "2021-01-01",
+                            "2021-12-31",
+                            "2022-05-02",
+                        ),
+                        _d(
+                            52_605_000_000,
+                            acc22,
+                            "20-F",
+                            2022,
+                            "FY",
+                            "2022-01-01",
+                            "2022-12-31",
+                            "2023-04-07",
+                        ),
+                    ]
+                }
+            },
+            "AdjustedWeightedAverageShares": {
+                "units": {
+                    "shares": [
+                        _d(
+                            1_359_751_776_000,
+                            acc21,
+                            "20-F",
+                            2021,
+                            "FY",
+                            "2021-01-01",
+                            "2021-12-31",
+                            "2022-05-02",
+                        ),
+                        _d(
+                            1_147_368_000,
+                            acc22,
+                            "20-F",
+                            2022,
+                            "FY",
+                            "2022-01-01",
+                            "2022-12-31",
+                            "2023-04-07",
+                        ),
+                    ]
+                }
+            },
+        },
+        "dei": {
+            "EntityCommonStockSharesOutstanding": {
+                "units": {
+                    "shares": [
+                        _i(1_231_150_560, acc20, "20-F", 2020, "FY", "2020-12-31", "2021-03-11"),
+                        _i(1_145_993_969, acc22, "20-F", 2022, "FY", "2022-12-31", "2023-04-07"),
+                    ]
+                }
+            }
+        },
+    }
+    cf_zip, sub_zip = _write_single_cik_zips(
+        tmp_path,
+        cik=cik,
+        entity_name="Lufax Holding Ltd",
+        tickers=["LU"],
+        facts=facts,
+        filings=[
+            _sub_row(acc20, "20-F", "2020-12-31", "2021-03-11T12:00:00.000Z"),
+            _sub_row(acc21, "20-F", "2021-12-31", "2022-05-02T12:00:00.000Z"),
+            _sub_row(acc22, "20-F", "2022-12-31", "2023-04-07T12:00:00.000Z"),
+        ],
+        prefix="lu",
+    )
+    proj = project_bulk_companyfacts_zips(cf_zip, sub_zip)
+    by_accn = {r.accession_number: r for r in proj.fundamental_rows}
+
+    assert by_accn[acc20].dei_shares_outstanding == Decimal(1_231_150_560)
+    assert by_accn[acc21].diluted_shares is None
+    prov21 = json.loads(by_accn[acc21].source_tags_json)
+    assert prov21["rejected_diluted_shares"]["value"] == "1359751776000"
+    assert any(
+        f["code"] == "DILUTED_SHARES_REJECTED"
+        and f["severity"] == "ERROR"
+        and f["reason"] == "implausible_pit_scale_jump"
+        and f["pit_baseline_shares"] == "1231150560"
+        for f in prov21["quality_flags"]
+    )
+
+    # 2023-04-07 recovers cleanly without baseline pollution from 1.36T
+    assert by_accn[acc22].diluted_shares == Decimal(1_147_368_000)
+    assert by_accn[acc22].dei_shares_outstanding == Decimal(1_145_993_969)
+    assert "quality_flags" not in json.loads(by_accn[acc22].source_tags_json)
+
+    # Even if start_year=2021 omits 2020, 1.36T > 1e12 is still rejected without EPS/DEI
+    proj_cut = project_bulk_companyfacts_zips(cf_zip, sub_zip, start_year=2021)
+    by_cut = {r.accession_number: r for r in proj_cut.fundamental_rows}
+    assert by_cut[acc21].diluted_shares is None
+    assert any(
+        f["code"] == "DILUTED_SHARES_REJECTED"
+        and f["severity"] == "ERROR"
+        and f["reason"] == "uncorroborated_exceeds_1e12"
+        for f in json.loads(by_cut[acc21].source_tags_json)["quality_flags"]
+    )
+
+
+def test_pags_and_bak_uncorroborated_1000x_shares_flagged_and_isolated(tmp_path: Path) -> None:
+    # PAGS (CIK 0001712807, 20-F, BRL): 3 consecutive years ~3.3e11 (eps=None, dei=None)
+    pags_cik = "0001712807"
+    pags_accns = [f"{pags_cik}-21-000001", f"{pags_cik}-22-000001", f"{pags_cik}-23-000001"]
+    pags_facts = {
+        "ifrs-full": {
+            "Revenue": {
+                "units": {
+                    "BRL": [
+                        _d(
+                            6_811_000_000,
+                            pags_accns[0],
+                            "20-F",
+                            2020,
+                            "FY",
+                            "2020-01-01",
+                            "2020-12-31",
+                            "2021-04-27",
+                        ),
+                        _d(
+                            10_426_000_000,
+                            pags_accns[1],
+                            "20-F",
+                            2021,
+                            "FY",
+                            "2021-01-01",
+                            "2021-12-31",
+                            "2022-05-02",
+                        ),
+                        _d(
+                            15_347_000_000,
+                            pags_accns[2],
+                            "20-F",
+                            2022,
+                            "FY",
+                            "2022-01-01",
+                            "2022-12-31",
+                            "2023-04-28",
+                        ),
+                    ]
+                }
+            },
+            "AdjustedWeightedAverageShares": {
+                "units": {
+                    "shares": [
+                        _d(
+                            329_814_177_000,
+                            pags_accns[0],
+                            "20-F",
+                            2020,
+                            "FY",
+                            "2020-01-01",
+                            "2020-12-31",
+                            "2021-04-27",
+                        ),
+                        _d(
+                            332_174_824_000,
+                            pags_accns[1],
+                            "20-F",
+                            2021,
+                            "FY",
+                            "2021-01-01",
+                            "2021-12-31",
+                            "2022-05-02",
+                        ),
+                        _d(
+                            329_234_693_000,
+                            pags_accns[2],
+                            "20-F",
+                            2022,
+                            "FY",
+                            "2022-01-01",
+                            "2022-12-31",
+                            "2023-04-28",
+                        ),
+                    ]
+                }
+            },
+        }
+    }
+    cf_pags, sub_pags = _write_single_cik_zips(
+        tmp_path,
+        cik=pags_cik,
+        entity_name="PagSeguro Digital Ltd",
+        tickers=["PAGS"],
+        facts=pags_facts,
+        filings=[
+            _sub_row(pags_accns[0], "20-F", "2020-12-31", "2021-04-27T12:00:00.000Z"),
+            _sub_row(pags_accns[1], "20-F", "2021-12-31", "2022-05-02T12:00:00.000Z"),
+            _sub_row(pags_accns[2], "20-F", "2022-12-31", "2023-04-28T12:00:00.000Z"),
+        ],
+        prefix="pags",
+    )
+    pags_proj = project_bulk_companyfacts_zips(cf_pags, sub_pags)
+    for r in pags_proj.fundamental_rows:
+        prov = json.loads(r.source_tags_json)
+        assert any(
+            f["code"] == "SHARE_COUNT_ABOVE_2E11_UNVERIFIED" and f["severity"] == "ERROR"
+            for f in prov["quality_flags"]
+        )
+
+    # BAK (CIK 0001071438, 20-F, BRL):
+    # 2019-10-08: 796,022,846,000 -> flagged ERROR & excluded from prior baseline;
+    # 2021-05-14: 795,992,693 -> clean without spurious PIT jump warning!
+    bak_cik = "0001071438"
+    bak_acc1 = f"{bak_cik}-19-000001"
+    bak_acc2 = f"{bak_cik}-21-000001"
+    bak_facts = {
+        "ifrs-full": {
+            "Revenue": {
+                "units": {
+                    "BRL": [
+                        _d(
+                            52_000_000_000,
+                            bak_acc1,
+                            "20-F",
+                            2018,
+                            "FY",
+                            "2018-01-01",
+                            "2018-12-31",
+                            "2019-10-08",
+                        ),
+                        _d(
+                            58_543_000_000,
+                            bak_acc2,
+                            "20-F",
+                            2020,
+                            "FY",
+                            "2020-01-01",
+                            "2020-12-31",
+                            "2021-05-14",
+                        ),
+                    ]
+                }
+            },
+            "AdjustedWeightedAverageShares": {
+                "units": {
+                    "shares": [
+                        _d(
+                            796_022_846_000,
+                            bak_acc1,
+                            "20-F",
+                            2018,
+                            "FY",
+                            "2018-01-01",
+                            "2018-12-31",
+                            "2019-10-08",
+                        ),
+                        _d(
+                            795_992_693,
+                            bak_acc2,
+                            "20-F",
+                            2020,
+                            "FY",
+                            "2020-01-01",
+                            "2020-12-31",
+                            "2021-05-14",
+                        ),
+                    ]
+                }
+            },
+        }
+    }
+    cf_bak, sub_bak = _write_single_cik_zips(
+        tmp_path,
+        cik=bak_cik,
+        entity_name="Braskem S.A.",
+        tickers=["BAK"],
+        facts=bak_facts,
+        filings=[
+            _sub_row(bak_acc1, "20-F", "2018-12-31", "2019-10-08T12:00:00.000Z"),
+            _sub_row(bak_acc2, "20-F", "2020-12-31", "2021-05-14T12:00:00.000Z"),
+        ],
+        prefix="bak",
+    )
+    bak_rows = {
+        r.accession_number: r
+        for r in project_bulk_companyfacts_zips(cf_bak, sub_bak).fundamental_rows
+    }
+    assert any(
+        f["code"] == "SHARE_COUNT_ABOVE_2E11_UNVERIFIED" and f["severity"] == "ERROR"
+        for f in json.loads(bak_rows[bak_acc1].source_tags_json)["quality_flags"]
+    )
+    assert bak_rows[bak_acc2].diluted_shares == Decimal(795_992_693)
+    assert "quality_flags" not in json.loads(bak_rows[bak_acc2].source_tags_json)
+
+
+def test_paired_uncorroborated_shares_above_bounds_rejected_and_flagged() -> None:
+    """Paired diluted & DEI shares without NI/EPS must still enforce >2e11 / PIT / >1e12 gates."""
+    values_jump: dict[str, Decimal | None] = {
+        "net_income": Decimal(50_000_000),
+        "eps_diluted": None,
+        "diluted_shares": Decimal(1_500_000_000_000),
+    }
+    prov_jump: dict[str, object] = {"diluted_shares": {"namespace": "us-gaap", "tag": "S"}}
+    dei_val, dei_end = adjudicate_row_shares(
+        values_jump,
+        prov_jump,
+        Decimal(1_400_000_000_000),
+        date(2022, 12, 31),
+        {"tag": "dei:EntityCommonStockSharesOutstanding"},
+        pit_baseline_shares=Decimal(1_000_000_000),
+    )
+    assert values_jump["diluted_shares"] is None
+    assert dei_val is None
+    assert dei_end is None
+    assert "rejected_diluted_shares" in prov_jump
+    assert "rejected_dei_common_shares_outstanding" in prov_jump
+    jump_flags = {f["code"]: f["severity"] for f in prov_jump["quality_flags"]}  # type: ignore[index]
+    assert jump_flags["DILUTED_SHARES_REJECTED"] == "ERROR"
+    assert jump_flags["DEI_SHARES_REJECTED"] == "ERROR"
+
+    values_330b: dict[str, Decimal | None] = {
+        "net_income": Decimal(50_000_000),
+        "eps_diluted": None,
+        "diluted_shares": Decimal(330_000_000_000),
+    }
+    prov_330b: dict[str, object] = {}
+    dei_ok, _ = adjudicate_row_shares(
+        values_330b,
+        prov_330b,
+        Decimal(330_000_000_000),
+        date(2022, 12, 31),
+        None,
+        pit_baseline_shares=None,
+    )
+    assert values_330b["diluted_shares"] == Decimal(330_000_000_000)
+    assert dei_ok == Decimal(330_000_000_000)
+    codes_330b = {f["code"]: f["severity"] for f in prov_330b["quality_flags"]}  # type: ignore[index]
+    assert codes_330b == {
+        "SHARE_COUNT_ABOVE_2E11_UNVERIFIED": "ERROR",
+        "DEI_SHARES_ABOVE_2E11_UNVERIFIED": "ERROR",
+    }

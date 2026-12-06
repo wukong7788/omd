@@ -594,6 +594,24 @@ uv run omd sec financials fetch-fx-rates \
   --output artifacts/pit-fx-rates.parquet \
   --json
 
+# Fetch & cache PIT Form 20-F ADS-to-ordinary-share ratios from submissions.zip (rate-limited, resumable):
+uv run omd sec financials fetch-adr-ratios \
+  --submissions-zip /path/to/submissions.zip \
+  --universe-ciks artifacts/adr_ciks.txt \
+  --cache-dir artifacts/adr-ratio-cache \
+  --output artifacts/sec-adr-ratios \
+  --max-rps 6.0 \
+  --user-agent-file /path/to/private-sec-contact.txt \
+  --json
+
+# Apply PIT ADR ratios to an existing bulk (native or USD) dataset without scaling dollar totals:
+uv run omd sec financials apply-adr-ratios \
+  --bulk-dataset artifacts/sec-bulk-pit-usd \
+  --adr-ratios artifacts/sec-adr-ratios \
+  --output artifacts/sec-bulk-pit-usd-adr \
+  --replace-primary-share-columns \
+  --json
+
 # Inspect local symbol= or cik= partitions:
 uv run omd sec financials inspect --root artifacts/sec-financials --symbol AAPL --rows
 uv run omd sec financials inspect --root artifacts/sec-financials --cik 0001046179 --rows
@@ -635,6 +653,26 @@ external FX, `translate_bulk_dataset_to_usd`, `build_usd_translated_fundamentals
 `omd sec financials translate-usd`, and `omd sec financials bulk-project --usd-output ...`
 automatically fetch daily ECB reference rates via `fetch_frankfurter_fx_rates`
 (opt out with `auto_fetch_fx=False` / `--no-auto-fx`).
+
+For FPI / ADR (`20-F`) issuers whose SEC filings report ordinary shares while US
+equities trade per ADS, `fetch_sec_adr_ratios_from_submissions_zip` /
+`build_adr_ratios_dataset` (`omd sec financials fetch-adr-ratios`) extract
+auditable PIT ratios (`sec-adr-ratios-v1`, distinguishing `RESOLVED`,
+`DIRECT_ORDINARY`, `AMBIGUOUS`, `UNKNOWN`, and `FETCH_FAILED`) from
+`submissions.zip`-located filing documents with rate limiting, retries, and
+resume caching. `apply_adr_ratios_to_bulk_rows`, `apply_adr_ratios_to_usd_rows`,
+and `build_adr_adjusted_fundamentals_dataset` (`omd sec financials apply-adr-ratios`
+or `--adr-output` / `--adr-ratios` on `bulk-project` / `translate-usd`) convert
+only share counts (`diluted_shares`, `dei_shares_outstanding`) and per-share EPS
+(`eps_diluted`, `eps_diluted_usd`, skipping EPS already reported per-ADS), never
+scaling company-level dollar totals, and retaining original `*_ordinary` values
+alongside `*_adr` columns and provenance (`share_basis`, `ordinary_shares_per_adr`).
+`cross_verify_shares_with_yfinance` / `cross_verify_dataset_with_yfinance`
+provide non-PIT live diagnostics against `yfinance` `sharesOutstanding`.
+`ohmydata.tools.fundamental_qc` (`run_fundamental_qc`, `detect_shares_eps_mismatch`)
+enforces `max_plausible_shares=1e12` and tiered `uncorroborated_shares_threshold=2e11`
+guards, and `bulk_zip` rejects uncorroborated `>= 500x` PIT share jumps above
+`2e11` (and `> 1e12` uncorroborated counts) with `ERROR` quality flags.
 
 Python SDK example with injected credentials:
 

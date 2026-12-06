@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ...core.snapshot import SnapshotStore
+from ._cli_financials_adr import run_apply_adr_ratios, run_fetch_adr_ratios
 from ._cli_financials_args import (
     PARSER_VERSIONS,
     add_financials_commands,
@@ -277,6 +278,10 @@ def run_financials(
         run_translate_usd(args, payload, log_progress, fx_fetcher=fetch_frankfurter_fx_rates)
     elif cmd == "fetch-fx-rates":
         run_fetch_fx_rates(args, payload, log_progress, fx_fetcher=fetch_frankfurter_fx_rates)
+    elif cmd == "fetch-adr-ratios":
+        exit_code = run_fetch_adr_ratios(args, payload, http_client_cls, log_progress)
+    elif cmd == "apply-adr-ratios":
+        run_apply_adr_ratios(args, payload, log_progress)
     else:
         if not getattr(args, "root", None):
             raise ValueError("--root is required")

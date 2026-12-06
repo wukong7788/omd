@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.10.0 — 2026-12-05
+
+### Added
+
+- Add auditable, free, PIT-safe SEC Form `20-F` / `40-F` ADR ratio extraction
+  and dataset persistence in `ohmydata.providers.sec`:
+  - `parse_sec_adr_ratio_from_document` / `extract_clean_filing_text`
+    (`SecAdrRatioStatus`: `RESOLVED`, `DIRECT_ORDINARY`, `AMBIGUOUS`, `UNKNOWN`,
+    `FETCH_FAILED`) parsing Section 12(b) cover tables and body text while
+    isolating historical pre-split clauses and rejecting preferred-interest /
+    percentage false positives.
+  - `fetch_sec_adr_ratios_from_submissions_zip`, `build_adr_ratios_dataset`,
+    `write_adr_ratios_dataset`, `validate_adr_ratios_dataset`,
+    `load_adr_ratio_table`, `SecAdrRatioRecord`, `SecAdrRatioTable`
+    (`sec-adr-ratios-v1` Parquet + manifest with `SecRateLimiter`,
+    `SecHttpClient` retries, optional atomic resume cache `--cache-dir`,
+    optional `SnapshotStore`, and complete per-CIK/per-filing coverage &
+    failure outcomes).
+- Add explicit PIT-safe ADR-equivalent share and EPS conversion in
+  `ohmydata.providers.sec.adr_conversion` (`apply_adr_ratios_to_bulk_rows`,
+  `apply_adr_ratios_to_usd_rows`, `build_adr_adjusted_fundamentals_dataset`,
+  `validate_adr_adjusted_fundamentals_dataset`, schemas
+  `sec-bulk-fundamentals-adr-v1` and `sec-bulk-fundamentals-usd-adr-v1`), plus
+  optional `adr_output_dir` / `adr_ratios` / `replace_primary_share_columns`
+  parameters on `build_bulk_companyfacts_dataset` and CLI commands
+  `omd sec financials fetch-adr-ratios`, `omd sec financials apply-adr-ratios`,
+  and `--adr-output` / `--adr-ratios` / `--replace-primary-share-columns` on
+  `bulk-project` and `translate-usd`. Conversions scale only share counts and
+  ordinary-basis EPS, never altering company-level dollar totals, and retain
+  native `*_ordinary` values alongside `*_adr` columns and provenance.
+- Add non-PIT diagnostic helper `cross_verify_shares_with_yfinance` /
+  `cross_verify_dataset_with_yfinance` (`SecYFinanceShareCrossCheck`) to
+  corroborate current `20-F` ADR ratios and flag `1000x` SEC scaling defects
+  (such as `PAGS`) without mutating PIT ratios.
+
+### Changed
+
+- Tighten `ohmydata.tools.fundamental_qc` (`detect_shares_eps_mismatch`,
+  `run_fundamental_qc`) default `max_plausible_shares` from `1e13` to `1e12`
+  and add tiered `uncorroborated_shares_threshold=2e11` (blocking
+  uncorroborated `> 2e11` share counts such as `PAGS` `3.3e11` and `BAK`
+  `7.96e11` as `IMPLAUSIBLE_SHARE_COUNT` `ERROR` while emitting `WARNING` when
+  corroborated by `net_income / eps_diluted`).
+- Permit `SecHttpClient.open(..., accept="text/plain")` for legacy `.txt` SEC
+  filings while preserving strict allowlists on `text/html`, `xml`, `zip`, and
+  `json`.
+
+### Fixed
+
+- Reject uncorroborated `>= 500x` PIT share-count jumps exceeding `2e11` shares
+  (and uncorroborated `> 1e12` counts) to `None` with `ERROR`-severity
+  `DILUTED_SHARES_REJECTED` / `DEI_SHARES_REJECTED` flags in SEC bulk ZIP
+  adjudication (`_bulk_zip_shares`), and prevent `> 2e11` unverified `ERROR`
+  share rows (`LU` `1.36T`, `BAK` `7.96e11`, `PAGS` `3.3e11`) from polluting
+  subsequent causal PIT share baselines.
+- Fix `SecAdrRatioTable.lookup_for_filing` so `20-F/A` amendments without
+  repeated ratio disclosures inherit same-period base `20-F` ratios across both
+  exact-accession and subsequent causal `prior_pit_filing` lookups.
+
 ## 0.9.0 — 2026-12-05
 
 ### Added

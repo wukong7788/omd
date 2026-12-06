@@ -134,11 +134,69 @@ def _pair_ratio(a: float, b: float) -> float:
     return a / b if a >= b else b / a
 
 
+def _share_count_finding(
+    finding_cls: Any,
+    *,
+    entity: str,
+    d_str: str,
+    metric: str,
+    raw_val: Any,
+    num_val: float | None,
+    plausible: bool,
+    tiered_threshold: float,
+    imp_val: float | None,
+) -> Any | None:
+    if raw_val is None:
+        return None
+    if not plausible:
+        reason = (
+            "non_positive_or_non_finite"
+            if num_val is None or num_val <= 0.0
+            else "exceeds_max_plausible_shares"
+        )
+        return make_finding(
+            finding_cls,
+            entity,
+            d_str,
+            FundamentalQualityCategory.IMPLAUSIBLE_SHARE_COUNT,
+            QualitySeverity.ERROR,
+            f"Implausible {metric} value: {raw_val!r}",
+            {"metric": metric, "value": num_val, "reason": reason},
+        )
+    if num_val is not None and num_val > tiered_threshold:
+        corroborated = imp_val is not None and _pair_ratio(num_val, imp_val) <= 10.0
+        severity = QualitySeverity.WARNING if corroborated else QualitySeverity.ERROR
+        reason = (
+            "exceeds_tiered_threshold_corroborated"
+            if corroborated
+            else "exceeds_tiered_threshold_uncorroborated"
+        )
+        metrics: dict[str, Any] = {
+            "metric": metric,
+            "value": num_val,
+            "threshold": tiered_threshold,
+            "reason": reason,
+        }
+        if imp_val is not None:
+            metrics["implied_shares_ni_eps"] = imp_val
+        return make_finding(
+            finding_cls,
+            entity,
+            d_str,
+            FundamentalQualityCategory.IMPLAUSIBLE_SHARE_COUNT,
+            severity,
+            f"Large unverified {metric} value ({num_val:g} > {tiered_threshold:g})",
+            metrics,
+        )
+    return None
+
+
 def detect_shares_eps_mismatch_work(
     work: Any,
     ratio_threshold: float,
     dei_implied_ratio_threshold: float,
     max_plausible_shares: float,
+    uncorroborated_shares_threshold: float,
     min_abs_eps: float,
     min_abs_net_income: float,
     finding_cls: Any,
@@ -158,7 +216,8 @@ def detect_shares_eps_mismatch_work(
     if has_d:
         d = pl_mod.col("_m_diluted_shares")
         checks.append(
-            d.is_not_null() & ((~d.is_finite()) | (d <= 0.0) | (d > max_plausible_shares))
+            d.is_not_null()
+            & ((~d.is_finite()) | (d <= 0.0) | (d > uncorroborated_shares_threshold))
         )
         if has_ni and has_eps:
             ni = pl_mod.col("_m_net_income")
@@ -180,7 +239,8 @@ def detect_shares_eps_mismatch_work(
     if has_s:
         s = pl_mod.col("_m_dei_shares_outstanding")
         checks.append(
-            s.is_not_null() & ((~s.is_finite()) | (s <= 0.0) | (s > max_plausible_shares))
+            s.is_not_null()
+            & ((~s.is_finite()) | (s <= 0.0) | (s > uncorroborated_shares_threshold))
         )
         if has_ni and has_eps:
             ni = pl_mod.col("_m_net_income")
@@ -241,31 +301,6 @@ def detect_shares_eps_mismatch_work(
         d_plausible = d_val is not None and 0.0 < d_val <= max_plausible_shares
         s_plausible = s_val is not None and 0.0 < s_val <= max_plausible_shares
 
-        if raw_d is not None and not d_plausible:
-            findings.append(
-                make_finding(
-                    finding_cls,
-                    entity,
-                    d_str,
-                    FundamentalQualityCategory.IMPLAUSIBLE_SHARE_COUNT,
-                    QualitySeverity.ERROR,
-                    f"Implausible diluted_shares value: {raw_d!r}",
-                    {"metric": "diluted_shares", "value": d_val},
-                )
-            )
-        if raw_s is not None and not s_plausible:
-            findings.append(
-                make_finding(
-                    finding_cls,
-                    entity,
-                    d_str,
-                    FundamentalQualityCategory.IMPLAUSIBLE_SHARE_COUNT,
-                    QualitySeverity.ERROR,
-                    f"Implausible dei_shares_outstanding value: {raw_s!r}",
-                    {"metric": "dei_shares_outstanding", "value": s_val},
-                )
-            )
-
         imp_val: float | None = None
         if (
             ni_val is not None
@@ -277,6 +312,24 @@ def detect_shares_eps_mismatch_work(
             cand_imp = ni_val / eps_val
             if cand_imp > 0.0:
                 imp_val = cand_imp
+
+        for metric, raw_v, num_v, plausible in (
+            ("diluted_shares", raw_d, d_val, d_plausible),
+            ("dei_shares_outstanding", raw_s, s_val, s_plausible),
+        ):
+            f_item = _share_count_finding(
+                finding_cls,
+                entity=entity,
+                d_str=d_str,
+                metric=metric,
+                raw_val=raw_v,
+                num_val=num_v,
+                plausible=plausible,
+                tiered_threshold=uncorroborated_shares_threshold,
+                imp_val=imp_val,
+            )
+            if f_item is not None:
+                findings.append(f_item)
 
         if d_plausible and s_plausible and d_val is not None and s_val is not None:
             ds_ratio = _pair_ratio(d_val, s_val)

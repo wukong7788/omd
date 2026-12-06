@@ -376,7 +376,56 @@ def test_fundamental_qc_validates_thresholds_and_supports_new_tech_metrics() -> 
         detect_shares_eps_mismatch(df, ratio_threshold=1.0)
     with pytest.raises(ValueError, match="jump_ratio_threshold"):
         detect_cross_period_scale_jumps(df, jump_ratio_threshold=0.5)
+    with pytest.raises(ValueError, match="uncorroborated_shares_threshold"):
+        detect_shares_eps_mismatch(df, uncorroborated_shares_threshold=0.0)
     with pytest.raises(ValueError, match="Unknown fundamental scale-jump column"):
         detect_cross_period_scale_jumps(df, columns=("nonexistent_col",))
     with pytest.raises(ValueError, match="Unknown fundamental scale-jump column"):
         run_fundamental_qc(df, jump_columns=("nonexistent_col",))
+
+
+def test_fundamental_qc_catches_lu_pags_bak_while_preserving_valid_adrs_and_tiered_warning() -> (
+    None
+):
+    df = pl.DataFrame(
+        {
+            "symbol": ["LU", "PAGS", "BAK", "SNPTY", "CEO", "CORR250B"],
+            "period_end": [
+                "2021-12-31",
+                "2022-12-31",
+                "2018-12-31",
+                "2024-12-31",
+                "2020-12-31",
+                "2024-12-31",
+            ],
+            "net_income": [None, None, None, None, None, 2.5e10],
+            "eps_diluted": [None, None, None, None, None, 0.10],
+            "diluted_shares": [
+                1_359_751_776_000.0,  # LU 1.36T (> 1e12 hard cap) -> ERROR
+                332_174_824_000.0,  # PAGS 332B (> 2e11 uncorroborated) -> ERROR
+                796_022_846_000.0,  # BAK 796B (> 2e11 uncorroborated) -> ERROR
+                121_071_209_646.0,  # SNPTY 121B ordinary shares (< 2e11) -> clean
+                44_656_022_966.0,  # CEO 44.6B ordinary shares (< 2e11) -> clean
+                2.5e11,  # 250B corroborated by NI/EPS (2.5e10 / 0.10 = 2.5e11) -> WARNING
+            ],
+        }
+    )
+    findings = detect_shares_eps_mismatch(df)
+    by_sym = {f.symbol: f for f in findings}
+
+    for bad_sym in ("LU", "PAGS", "BAK"):
+        assert bad_sym in by_sym
+        assert by_sym[bad_sym].category is FundamentalQualityCategory.IMPLAUSIBLE_SHARE_COUNT
+        assert by_sym[bad_sym].severity is QualitySeverity.ERROR
+
+    assert "SNPTY" not in by_sym
+    assert "CEO" not in by_sym
+
+    assert by_sym["CORR250B"].category is FundamentalQualityCategory.IMPLAUSIBLE_SHARE_COUNT
+    assert by_sym["CORR250B"].severity is QualitySeverity.WARNING
+    assert by_sym["CORR250B"].metrics["reason"] == "exceeds_tiered_threshold_corroborated"
+
+    report = run_fundamental_qc(df, dataset="adr-1000x-check")
+    assert report.status == "BLOCKED_DATA"
+    assert report.summary_counts["ERROR"] == 3
+    assert report.summary_counts["WARNING"] == 1
