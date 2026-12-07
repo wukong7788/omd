@@ -618,8 +618,10 @@ def test_concurrent_receipts_and_publish_interruption(
 
 
 def test_snapshot_module_has_no_provider_or_dataframe_imports() -> None:
-    source = Path(__file__).parents[2].joinpath("src/ohmydata/core/snapshot.py").read_text()
-    assert all(token not in source for token in ("pandas", "polars", "tushare"))
+    core_dir = Path(__file__).parents[2].joinpath("src/ohmydata/core")
+    for name in ("snapshot.py", "_snapshot_models.py", "_snapshot_validation.py"):
+        source = (core_dir / name).read_text()
+        assert all(token not in source for token in ("pandas", "polars", "tushare"))
 
 
 def test_observe_invalid_serialization_and_mode(tmp_path: Path) -> None:
@@ -671,3 +673,72 @@ def test_backdated_observation_tamper_rejected_on_read(tmp_path: Path) -> None:
     )
     with pytest.raises(SnapshotIntegrityError):
         store.replay_observation(forged)
+
+
+def test_list_latest_and_replay_latest_across_history_and_filters(tmp_path: Path) -> None:
+    spec = RequestSpec("synthetic", "bars", {"symbol": "TSM"}, ())
+    store = SnapshotStore(tmp_path)
+    assert store.list_snapshots(spec) == ()
+    assert store.latest_snapshot(spec) is None
+    assert store.replay_latest(spec) is None
+
+    t1 = datetime(2024, 1, 1, tzinfo=UTC)
+    t2 = datetime(2024, 1, 2, tzinfo=UTC)
+    t3 = datetime(2024, 1, 3, tzinfo=UTC)
+    obs1 = store.observe(spec, b"v1", t1, "bytes-v1")
+    obs2 = store.observe(spec, b"v2", t2, "bytes-v2")
+    assert [r.response_sha256 for r in store.list_snapshots(spec)] == [
+        obs1.response_sha256,
+        obs2.response_sha256,
+    ]
+    latest_v2 = store.latest_snapshot(spec)
+    assert latest_v2 is not None and latest_v2.response_sha256 == obs2.response_sha256
+    replay_v2 = store.replay_latest(spec)
+    assert replay_v2 is not None and replay_v2.payload == b"v2"
+    replay_v1 = store.replay_latest(spec, serialization="bytes-v1")
+    assert replay_v1 is not None and replay_v1.payload == b"v1"
+
+    # Re-observing v1 at t3 makes v1 the deterministic latest observed snapshot.
+    store.observe(spec, b"v1", t3, "bytes-v1")
+    latest = store.latest_snapshot(spec)
+    assert latest is not None and latest.response_sha256 == obs1.response_sha256
+    replay_reobs = store.replay_latest(spec)
+    assert replay_reobs is not None and replay_reobs.payload == b"v1"
+
+    # FROZEN snapshot coexists and can be filtered independently.
+    frozen_ref = store.write(spec, b"frozen-v", t3, "bytes-v1", SnapshotMode.FROZEN)
+    assert store.latest_snapshot(spec, mode=SnapshotMode.FROZEN) == frozen_ref
+    replay_frozen = store.replay_latest(spec, mode=SnapshotMode.FROZEN)
+    assert replay_frozen is not None and replay_frozen.payload == b"frozen-v"
+
+
+def test_list_and_replay_latest_reject_tampering_and_tolerate_abandoned_tmp(tmp_path: Path) -> None:
+    spec = RequestSpec("synthetic", "bars", {"symbol": "ASML"}, ())
+    store = SnapshotStore(tmp_path)
+    store.observe(spec, b"payload", datetime(2024, 1, 1, tzinfo=UTC), "bytes-v1")
+    ref = store.latest_snapshot(spec)
+    assert ref is not None
+
+    # Abandoned .tmp-* directory from an interrupted write is tolerated safely.
+    abandoned = ref.path.parent / ".tmp-abandoned"
+    abandoned.mkdir()
+    replayed = store.replay_latest(spec)
+    assert replayed is not None and replayed.payload == b"payload"
+    abandoned.rmdir()
+
+    # Unexpected non-.tmp directory raises SnapshotIntegrityError.
+    junk = ref.path.parent / "junk"
+    junk.mkdir()
+    with pytest.raises(SnapshotIntegrityError):
+        store.list_snapshots(spec)
+    junk.rmdir()
+
+    # Tampered response.bin triggers SnapshotIntegrityError on replay_latest.
+    (ref.path / "response.bin").write_bytes(b"corrupt")
+    with pytest.raises(SnapshotIntegrityError):
+        store.replay_latest(spec)
+
+    # Deleting snapshot while leaving orphan observations dir triggers SnapshotIntegrityError.
+    shutil.rmtree(ref.path)
+    with pytest.raises(SnapshotIntegrityError):
+        store.list_snapshots(spec)

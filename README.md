@@ -594,14 +594,26 @@ uv run omd sec financials fetch-fx-rates \
   --output artifacts/pit-fx-rates.parquet \
   --json
 
-# Fetch & cache PIT Form 20-F ADS-to-ordinary-share ratios from submissions.zip (rate-limited, resumable):
+# Fetch & cache PIT Form 20-F ADS-to-ordinary-share ratios from submissions.zip
+# (rate-limited, resumable; replays verified local snapshots before HTTP fallback):
 uv run omd sec financials fetch-adr-ratios \
   --submissions-zip /path/to/submissions.zip \
   --universe-ciks artifacts/adr_ciks.txt \
   --cache-dir artifacts/adr-ratio-cache \
+  --snapshot-dir artifacts/adr-ratio-snapshots \
   --output artifacts/sec-adr-ratios \
   --max-rps 6.0 \
   --user-agent-file /path/to/private-sec-contact.txt \
+  --json
+
+# Pure offline re-parse from retained snapshots (no --user-agent or network required):
+uv run omd sec financials fetch-adr-ratios \
+  --submissions-zip /path/to/submissions.zip \
+  --universe-ciks artifacts/adr_ciks.txt \
+  --cache-dir artifacts/adr-ratio-cache \
+  --snapshot-dir artifacts/adr-ratio-snapshots \
+  --output artifacts/sec-adr-ratios-offline \
+  --offline \
   --json
 
 # Apply PIT ADR ratios to an existing bulk (native or USD) dataset without scaling dollar totals:
@@ -661,7 +673,11 @@ auditable PIT ratios (`sec-adr-ratios-v1`, distinguishing `RESOLVED`,
 `DIRECT_ORDINARY`, `AMBIGUOUS`, `UNKNOWN`, and `FETCH_FAILED`) from
 `submissions.zip`-located filing documents with rate limiting, retries
 (including `IncompleteRead` stream retries), `parser_version`-tagged resume
-caching (`sec-adr-ratio-parser-v2`), and bounded cover-prefix fallback on
+caching (`sec-adr-ratio-parser-v2`), verified local `SnapshotStore` replay
+(`sec-filing-document-bytes-v1` -> `cover_only=False`,
+`sec-filing-cover-prefix-bytes-v1` -> `cover_only=True`, bypassable with
+`--no-replay-snapshots` / `replay_snapshots=False`, or strict `--offline` /
+`offline=True` without network/User-Agent), and bounded cover-prefix fallback on
 oversized filings (`> max_document_bytes`, succeeding only when the cover page
 unambiguously resolves a ratio). Direct ordinary / `New York Registry Shares`
 `20-F` listings are detected strictly inside the Section 12(b) registration
@@ -1615,11 +1631,13 @@ Larger source admission remains deferred after [resource experiments](docs/plans
 SGML validation scans source spans to avoid copying unused document bodies.
 See the [observed bundle contract](docs/plans/sec-observed-lifecycle-bundle.md).
 
-`SnapshotStore.replay` and `replay_observation` also accept optional
-`max_payload_bytes` (a non-negative integer). Their default `None` preserves
-unlimited payload reads; exceeding an explicit limit raises
+`SnapshotStore.replay`, `replay_observation`, and `replay_latest` also accept
+optional `max_payload_bytes` (a non-negative integer). Their default `None`
+preserves unlimited payload reads; exceeding an explicit limit raises
 `SnapshotIntegrityError`. This limit covers response bytes, not JSON manifest
-metadata. Retain source snapshots and observation receipts alongside bundles.
+metadata. `SnapshotStore.list_snapshots` and `latest_snapshot` discover
+validated snapshots for a `RequestSpec` in deterministic chronological order.
+Retain source snapshots and observation receipts alongside bundles.
 
 ```python
 from datetime import UTC, datetime

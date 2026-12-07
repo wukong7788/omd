@@ -19,7 +19,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from ohmydata.cli import main as cli_main
-from ohmydata.core.snapshot import SnapshotStore
+from ohmydata.core.errors import SnapshotIntegrityError
+from ohmydata.core.snapshot import SnapshotMode, SnapshotStore
+from ohmydata.core.specs import RequestSpec
 from ohmydata.providers.sec import (
     ADR_ADJUSTED_FUNDAMENTALS_DATASET_SCHEMA,
     ADR_ADJUSTED_USD_DATASET_SCHEMA,
@@ -48,6 +50,7 @@ from ohmydata.providers.sec import (
     write_adr_ratios_dataset,
 )
 from ohmydata.providers.sec._adr_ratio_fetch import fetch_filing_document
+from ohmydata.providers.sec._adr_ratio_parser import ADR_RATIO_PARSER_VERSION
 from ohmydata.providers.sec.errors import ResourceLimitError
 from ohmydata.providers.yfinance.fundamentals import (
     YFinanceSymbolFundamentals,
@@ -1830,3 +1833,454 @@ def test_adr_fetch_incomplete_read_oversize_cover_and_cache_version(tmp_path: Pa
         utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
     )
     assert res_fail.table.iter_records()[0].status == SecAdrRatioStatus.FETCH_FAILED
+
+
+def test_adr_snapshot_replay_upgrade_cover_semantics_offline_and_integrity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Snapshot replay avoids HTTP/rate-limit/duplicate-observations, restores cover_only, and fails closed."""
+    tsm_cik = "0001046179"
+    hsbc_cik = "0001089113"
+    asml_cik = "0000937966"
+    tsm_acc = "0001046179-25-000010"
+    hsbc_acc = "0001089113-25-000040"
+    asml_acc = "0000937966-25-000010"
+    tsm_doc = "tsm20f.htm"
+    hsbc_doc = "hsbc20f.htm"
+    asml_doc = "asml20f.htm"
+    tsm_url = f"https://www.sec.gov/Archives/edgar/data/{int(tsm_cik)}/{tsm_acc.replace('-', '')}/{tsm_doc}"
+    hsbc_url = f"https://www.sec.gov/Archives/edgar/data/{int(hsbc_cik)}/{hsbc_acc.replace('-', '')}/{hsbc_doc}"
+    asml_url = f"https://www.sec.gov/Archives/edgar/data/{int(asml_cik)}/{asml_acc.replace('-', '')}/{asml_doc}"
+
+    sub_zip = tmp_path / "submissions.zip"
+    with zipfile.ZipFile(sub_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            f"CIK{tsm_cik}.json",
+            json.dumps(
+                _sub_payload(
+                    tsm_cik,
+                    "TSMC",
+                    ["TSM"],
+                    [
+                        (
+                            tsm_acc,
+                            "20-F",
+                            "2025-04-17",
+                            "2024-12-31",
+                            tsm_doc,
+                            "2025-04-17T12:00:00.000Z",
+                        )
+                    ],
+                )
+            ),
+        )
+        zf.writestr(
+            f"CIK{hsbc_cik}.json",
+            json.dumps(
+                _sub_payload(
+                    hsbc_cik,
+                    "HSBC",
+                    ["HSBC"],
+                    [
+                        (
+                            hsbc_acc,
+                            "20-F",
+                            "2025-02-20",
+                            "2024-12-31",
+                            hsbc_doc,
+                            "2025-02-20T12:00:00.000Z",
+                        )
+                    ],
+                )
+            ),
+        )
+        zf.writestr(
+            f"CIK{asml_cik}.json",
+            json.dumps(
+                _sub_payload(
+                    asml_cik,
+                    "ASML",
+                    ["ASML"],
+                    [
+                        (
+                            asml_acc,
+                            "20-F",
+                            "2025-03-05",
+                            "2024-12-31",
+                            asml_doc,
+                            "2025-03-05T12:00:00.000Z",
+                        )
+                    ],
+                )
+            ),
+        )
+
+    snap_dir = tmp_path / "snaps"
+    cache_dir = tmp_path / "cache"
+    store = SnapshotStore(snap_dir)
+
+    # Full-document snapshot with ratio in body past the 60k cover window -> requires cover_only=False.
+    tsm_body = _make_20f_html(
+        "<p>Cover page without ratio.</p>"
+        + ("a " * 35_000)
+        + "<p>Each ADS represents five Common Shares.</p>"
+    )
+    # Seed initial run via HTTP for TSM only; verify cache + snapshot written.
+    opener_seed = _FakeOpener({tsm_url: [_FakeHttpResp(200, tsm_body)]})
+    limiter_seed = SecRateLimiter(10.0, sleep=lambda _: None)
+    res_seed = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=SecHttpClient(
+            "OMDTest/1.0 (test@example.invalid)",
+            opener=opener_seed,
+            limiter=limiter_seed,
+            max_attempts=1,
+            sleep=lambda _: None,
+        ),
+        ciks=[tsm_cik],
+        cache_dir=cache_dir,
+        snapshot_store=store,
+        rate_limiter=limiter_seed,
+        utc_now=lambda: datetime(2026, 5, 1, tzinfo=UTC),
+    )
+    assert res_seed.table.iter_records()[0].ordinary_shares_per_adr == Decimal(5)
+    assert len(opener_seed.calls) == 1
+    assert limiter_seed.acquired_count == 1
+    obs_before = sorted(snap_dir.rglob("observation.json"))
+    assert len(obs_before) == 1
+
+    # Simulate parser upgrade invalidating cache_dir (stale v1 parser_version).
+    tsm_cache_file = cache_dir / f"cik={tsm_cik}" / f"{tsm_acc}.json"
+    stale_payload = json.loads(tsm_cache_file.read_text(encoding="utf-8"))
+    stale_payload["parser_version"] = "sec-adr-ratio-parser-v1"
+    stale_payload["ordinary_shares_per_adr"] = "99"
+    tsm_cache_file.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+    # Online run with zero-route opener: TSM must replay from snapshot_store with 0 HTTP,
+    # 0 rate-limiter acquires, 0 duplicate observations, and refresh cache_dir to current version.
+    opener_zero = _FakeOpener({})
+    limiter_zero = SecRateLimiter(10.0, sleep=lambda _: None)
+    res_replay = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=SecHttpClient(
+            "OMDTest/1.0 (test@example.invalid)",
+            opener=opener_zero,
+            limiter=limiter_zero,
+            max_attempts=1,
+            sleep=lambda _: None,
+        ),
+        ciks=[tsm_cik],
+        cache_dir=cache_dir,
+        snapshot_store=store,
+        rate_limiter=limiter_zero,
+        utc_now=lambda: datetime(2026, 5, 2, tzinfo=UTC),
+    )
+    assert opener_zero.calls == []
+    assert limiter_zero.acquired_count == 0
+    assert sorted(snap_dir.rglob("observation.json")) == obs_before
+    rec_tsm = res_replay.table.iter_records()[0]
+    assert rec_tsm.status == SecAdrRatioStatus.RESOLVED
+    assert rec_tsm.ordinary_shares_per_adr == Decimal(5)
+    assert rec_tsm.ratio_source == "sec_20f_body_text"
+    refreshed_cache = json.loads(tsm_cache_file.read_text(encoding="utf-8"))
+    assert refreshed_cache["parser_version"] == ADR_RATIO_PARSER_VERSION
+    assert refreshed_cache["ordinary_shares_per_adr"] == "5"
+
+    # Seed cover-prefix snapshot for HSBC (resolved in cover) and ASML (unresolved cover-only -> fail closed).
+    hsbc_cover = _make_20f_html(
+        "<p>American Depositary Shares, each representing 5 Ordinary Shares</p>"
+    )
+    asml_body_only = _make_20f_html(
+        "<p>Cover without ratio.</p>"
+        + ("b " * 35_000)
+        + "<p>Each ADS represents 2 ordinary shares.</p>"
+    )
+    store.observe(
+        RequestSpec(
+            "sec",
+            "edgar_adr_filing",
+            {"cik": hsbc_cik, "accession": hsbc_acc, "document": hsbc_doc},
+        ),
+        hsbc_cover,
+        datetime(2026, 5, 1, tzinfo=UTC),
+        "sec-filing-cover-prefix-bytes-v1",
+        SnapshotMode.APPEND,
+    )
+    store.observe(
+        RequestSpec(
+            "sec",
+            "edgar_adr_filing",
+            {"cik": asml_cik, "accession": asml_acc, "document": asml_doc},
+        ),
+        asml_body_only,
+        datetime(2026, 5, 1, tzinfo=UTC),
+        "sec-filing-cover-prefix-bytes-v1",
+        SnapshotMode.APPEND,
+    )
+
+    # Pure offline SDK run (http_client=None): HSBC resolves from cover prefix, ASML fails closed as FETCH_FAILED.
+    res_cover = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        ciks=[hsbc_cik, asml_cik],
+        cache_dir=cache_dir,
+        snapshot_store=store,
+        offline=True,
+        utc_now=lambda: datetime(2026, 5, 3, tzinfo=UTC),
+    )
+    by_cik = {r.cik: r for r in res_cover.table.iter_records()}
+    assert by_cik[hsbc_cik].status == SecAdrRatioStatus.RESOLVED
+    assert by_cik[hsbc_cik].ordinary_shares_per_adr == Decimal(5)
+    assert (cache_dir / f"cik={hsbc_cik}" / f"{hsbc_acc}.json").is_file()
+    assert by_cik[asml_cik].status == SecAdrRatioStatus.FETCH_FAILED
+    assert by_cik[asml_cik].error_type == "ResourceLimitError"
+    assert not (cache_dir / f"cik={asml_cik}" / f"{asml_acc}.json").exists()
+
+    # Later full-document snapshot for ASML supersedes older cover-prefix snapshot deterministically.
+    store.observe(
+        RequestSpec(
+            "sec",
+            "edgar_adr_filing",
+            {"cik": asml_cik, "accession": asml_acc, "document": asml_doc},
+        ),
+        asml_body_only,
+        datetime(2026, 5, 4, tzinfo=UTC),
+        "sec-filing-document-bytes-v1",
+        SnapshotMode.APPEND,
+    )
+    res_asml_full = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        ciks=[asml_cik],
+        cache_dir=cache_dir,
+        snapshot_store=store,
+        offline=True,
+        utc_now=lambda: datetime(2026, 5, 5, tzinfo=UTC),
+    )
+    assert res_asml_full.table.iter_records()[0].status == SecAdrRatioStatus.RESOLVED
+    assert res_asml_full.table.iter_records()[0].ordinary_shares_per_adr == Decimal(2)
+
+    # replay_snapshots=False bypasses snapshot_store and fetches over HTTP.
+    opener_bypass = _FakeOpener(
+        {
+            asml_url: [
+                _FakeHttpResp(
+                    200,
+                    _make_20f_html(
+                        "<p>Securities registered pursuant to Section 12(b) of the Act:</p>"
+                        "<p>Ordinary Shares ASML Nasdaq</p>"
+                    ),
+                )
+            ]
+        }
+    )
+    res_bypass = fetch_sec_adr_ratios_from_submissions_zip(
+        sub_zip,
+        http_client=SecHttpClient(
+            "OMDTest/1.0 (test@example.invalid)",
+            opener=opener_bypass,
+            max_attempts=1,
+            sleep=lambda _: None,
+        ),
+        ciks=[asml_cik],
+        snapshot_store=store,
+        replay_snapshots=False,
+        utc_now=lambda: datetime(2026, 5, 6, tzinfo=UTC),
+    )
+    assert opener_bypass.calls == [asml_url]
+    assert res_bypass.table.iter_records()[0].status == SecAdrRatioStatus.DIRECT_ORDINARY
+
+    # CLI --offline works without --user-agent: missing snapshot returns FETCH_FAILED (exit 1),
+    # then online hybrid mode fetches ONLY the missing snapshot (exit 0).
+    cli_snap = tmp_path / "cli-snaps"
+    cli_cache = tmp_path / "cli-cache"
+    SnapshotStore(cli_snap).observe(
+        RequestSpec(
+            "sec", "edgar_adr_filing", {"cik": tsm_cik, "accession": tsm_acc, "document": tsm_doc}
+        ),
+        tsm_body,
+        datetime(2026, 5, 1, tzinfo=UTC),
+        "sec-filing-document-bytes-v1",
+        SnapshotMode.APPEND,
+    )
+    ciks_file = tmp_path / "ciks.txt"
+    ciks_file.write_text(f"{tsm_cik}\n{hsbc_cik}\n", encoding="utf-8")
+    out_offline = tmp_path / "out-offline"
+    rc_off = cli_main(
+        [
+            "sec",
+            "financials",
+            "fetch-adr-ratios",
+            "--submissions-zip",
+            str(sub_zip),
+            "--universe-ciks",
+            str(ciks_file),
+            "--snapshot-dir",
+            str(cli_snap),
+            "--cache-dir",
+            str(cli_cache),
+            "--output",
+            str(out_offline),
+            "--offline",
+            "--json",
+        ]
+    )
+    assert rc_off == 1
+    off_table = load_adr_ratio_table(out_offline)
+    off_by_cik = {r.cik: r for r in off_table.iter_records()}
+    assert off_by_cik[tsm_cik].ordinary_shares_per_adr == Decimal(5)
+    assert off_by_cik[hsbc_cik].status == SecAdrRatioStatus.FETCH_FAILED
+    assert off_by_cik[hsbc_cik].error_type == "MissingSnapshot"
+
+    opener_hybrid = _FakeOpener({hsbc_url: [_FakeHttpResp(200, hsbc_cover)]})
+
+    def _hybrid_factory(
+        user_agent: str, *, limiter: Any = None, max_attempts: int = 3
+    ) -> SecHttpClient:
+        return SecHttpClient(
+            user_agent,
+            opener=opener_hybrid,
+            limiter=limiter,
+            max_attempts=max_attempts,
+            sleep=lambda _: None,
+        )
+
+    monkeypatch.setattr("ohmydata.providers.sec.cli.SecHttpClient", _hybrid_factory)
+    out_hybrid = tmp_path / "out-hybrid"
+    rc_hyb = cli_main(
+        [
+            "sec",
+            "financials",
+            "fetch-adr-ratios",
+            "--submissions-zip",
+            str(sub_zip),
+            "--universe-ciks",
+            str(ciks_file),
+            "--snapshot-dir",
+            str(cli_snap),
+            "--cache-dir",
+            str(cli_cache),
+            "--output",
+            str(out_hybrid),
+            "--user-agent",
+            "OMDTest/1.0 (test@example.invalid)",
+            "--json",
+        ]
+    )
+    assert rc_hyb == 0
+    assert opener_hybrid.calls == [hsbc_url]
+    hyb_table = load_adr_ratio_table(out_hybrid)
+    assert {r.cik: r.ordinary_shares_per_adr for r in hyb_table.iter_records()} == {
+        tsm_cik: Decimal(5),
+        hsbc_cik: Decimal(5),
+    }
+
+    # Corrupted snapshot, unsupported serialization, and exceeding max_document_bytes fail closed (SnapshotIntegrityError).
+    tamper_store = SnapshotStore(tmp_path / "tamper-snaps")
+    tsm_spec = RequestSpec(
+        "sec", "edgar_adr_filing", {"cik": tsm_cik, "accession": tsm_acc, "document": tsm_doc}
+    )
+    tamper_store.observe(
+        tsm_spec,
+        tsm_body,
+        datetime(2026, 5, 1, tzinfo=UTC),
+        "sec-filing-document-bytes-v1",
+        SnapshotMode.APPEND,
+    )
+    tamper_ref = tamper_store.latest_snapshot(tsm_spec)
+    assert tamper_ref is not None
+    with pytest.raises(SnapshotIntegrityError, match="exceeds limit"):
+        fetch_sec_adr_ratios_from_submissions_zip(
+            sub_zip,
+            ciks=[tsm_cik],
+            snapshot_store=tamper_store,
+            offline=True,
+            max_document_bytes=1024,
+        )
+
+    (tamper_ref.path / "response.bin").write_bytes(b"tampered!")
+    with pytest.raises(SnapshotIntegrityError):
+        fetch_sec_adr_ratios_from_submissions_zip(
+            sub_zip,
+            http_client=SecHttpClient(
+                "OMDTest/1.0 (test@example.invalid)",
+                opener=_FakeOpener({}),
+                sleep=lambda _: None,
+            ),
+            ciks=[tsm_cik],
+            snapshot_store=tamper_store,
+        )
+    assert (
+        cli_main(
+            [
+                "sec",
+                "financials",
+                "fetch-adr-ratios",
+                "--submissions-zip",
+                str(sub_zip),
+                "--ciks",
+                tsm_cik,
+                "--snapshot-dir",
+                str(tmp_path / "tamper-snaps"),
+                "--output",
+                str(tmp_path / "tamper-out"),
+                "--offline",
+            ]
+        )
+        == 2
+    )
+
+    bad_ser_store = SnapshotStore(tmp_path / "bad-ser-snaps")
+    bad_ser_store.observe(
+        RequestSpec(
+            "sec", "edgar_adr_filing", {"cik": tsm_cik, "accession": tsm_acc, "document": tsm_doc}
+        ),
+        tsm_body,
+        datetime(2026, 5, 1, tzinfo=UTC),
+        "unknown-serialization-v99",
+        SnapshotMode.APPEND,
+    )
+    with pytest.raises(SnapshotIntegrityError, match="unsupported SEC ADR snapshot serialization"):
+        fetch_sec_adr_ratios_from_submissions_zip(
+            sub_zip,
+            ciks=[tsm_cik],
+            snapshot_store=bad_ser_store,
+            offline=True,
+        )
+
+    # Fail-fast CLI validation for --offline without store/cache or combined with --no-replay-snapshots.
+    assert (
+        cli_main(
+            [
+                "sec",
+                "financials",
+                "fetch-adr-ratios",
+                "--submissions-zip",
+                str(sub_zip),
+                "--universe-ciks",
+                str(ciks_file),
+                "--output",
+                str(tmp_path / "bad-off-1"),
+                "--offline",
+            ]
+        )
+        == 2
+    )
+    assert (
+        cli_main(
+            [
+                "sec",
+                "financials",
+                "fetch-adr-ratios",
+                "--submissions-zip",
+                str(sub_zip),
+                "--universe-ciks",
+                str(ciks_file),
+                "--snapshot-dir",
+                str(cli_snap),
+                "--output",
+                str(tmp_path / "bad-off-2"),
+                "--offline",
+                "--no-replay-snapshots",
+            ]
+        )
+        == 2
+    )

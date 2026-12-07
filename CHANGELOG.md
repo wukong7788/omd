@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.2 — 2026-12-07
+
+### Added
+
+- Add `SnapshotStore.list_snapshots`, `latest_snapshot`, and `replay_latest`
+  (`ohmydata.core.snapshot`) for deterministic, manifest/observation-ledger and
+  SHA-256 validated lookup and bounded replay by `RequestSpec`.
+- Add verified local snapshot replay and pure offline re-parsing to SEC ADR
+  ratio extraction (`fetch_sec_adr_ratios_from_submissions_zip`,
+  `build_adr_ratios_dataset`, `omd sec financials fetch-adr-ratios`):
+  - On `--cache-dir` miss, `--snapshot-dir` / `snapshot_store` replays the
+    deterministic latest validated snapshot by default (`replay_snapshots=True`,
+    opt out via `--no-replay-snapshots` / `replay_snapshots=False`), mapping
+    `sec-filing-document-bytes-v1` to `cover_only=False` and
+    `sec-filing-cover-prefix-bytes-v1` to `cover_only=True` with `0.10.1`
+    fail-closed unresolved-cover protection, zero HTTP/rate-limiter usage, no
+    redundant snapshot observation writes, and automatic `--cache-dir` refresh
+    under `ADR_RATIO_PARSER_VERSION`.
+  - Support `--offline` / `offline=True` (no `--user-agent` or network
+    required), falling back to `FETCH_FAILED` (`MissingSnapshot`) when a local
+    snapshot is absent while still propagating `SnapshotIntegrityError`
+    fail-closed on tampered, oversized, or unsupported snapshots.
+
 ## 0.10.1 — 2026-12-06
 
 ### Fixed

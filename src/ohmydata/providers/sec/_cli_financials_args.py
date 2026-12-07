@@ -23,6 +23,8 @@ BOOL_CONFIG_KEYS = frozenset(
         "all_fpi",
         "replace_primary_share_columns",
         "strict_resolved",
+        "offline",
+        "no_replay_snapshots",
     }
 )
 PARSER_VERSIONS = (
@@ -186,7 +188,13 @@ def add_financials_commands(sec_subparsers: Any) -> None:
             "--max-history-pages",
         ),
         float_flags=("--max-rps",),
-        bool_flags=("--all-fpi", "--no-amendments", "--strict-resolved"),
+        bool_flags=(
+            "--all-fpi",
+            "--no-amendments",
+            "--strict-resolved",
+            "--offline",
+            "--no-replay-snapshots",
+        ),
     )
     _add_flags(
         fin.add_parser("apply-adr-ratios"),

@@ -50,19 +50,10 @@ def run_fetch_adr_ratios(
     if ciks is None and not all_fpi:
         raise ValueError("--universe-ciks, --ciks, or --all-fpi is required for fetch-adr-ratios")
 
-    user_agent = resolve_user_agent(args)
-    if not user_agent:
-        if getattr(args, "config", None):
-            user_agent = _load_user_agent_from_config(args.config)
-        else:
-            raise ValueError("--user-agent-file, --user-agent, or --config is required")
-
-    max_rps_raw = getattr(args, "max_rps", None)
-    max_rps = 6.0 if max_rps_raw is None else float(max_rps_raw)
-    rate_limiter = SecRateLimiter(max_requests_per_second=max_rps)
-    max_attempts_raw = getattr(args, "max_attempts", None)
-    max_attempts = 3 if max_attempts_raw is None else int(max_attempts_raw)
-    http_client = http_client_cls(user_agent, limiter=rate_limiter, max_attempts=max_attempts)
+    offline = bool(getattr(args, "offline", False))
+    replay_snapshots = not bool(getattr(args, "no_replay_snapshots", False))
+    if offline and not replay_snapshots:
+        raise ValueError("--offline cannot be combined with --no-replay-snapshots")
 
     cache_dir = getattr(args, "cache_dir", None)
     if cache_dir is not None:
@@ -72,6 +63,27 @@ def run_fetch_adr_ratios(
     if snapshot_dir is not None:
         ensure_safe_output_root(snapshot_dir)
         snapshot_store = SnapshotStore(Path(snapshot_dir))
+    if offline and snapshot_store is None and cache_dir is None:
+        raise ValueError("--snapshot-dir or --cache-dir is required with --offline")
+
+    user_agent = resolve_user_agent(args)
+    if offline:
+        rate_limiter = None
+        http_client = None
+        max_rps = 0.0
+    else:
+        if not user_agent:
+            if getattr(args, "config", None):
+                user_agent = _load_user_agent_from_config(args.config)
+            else:
+                raise ValueError("--user-agent-file, --user-agent, or --config is required")
+
+        max_rps_raw = getattr(args, "max_rps", None)
+        max_rps = 6.0 if max_rps_raw is None else float(max_rps_raw)
+        rate_limiter = SecRateLimiter(max_requests_per_second=max_rps)
+        max_attempts_raw = getattr(args, "max_attempts", None)
+        max_attempts = 3 if max_attempts_raw is None else int(max_attempts_raw)
+        http_client = http_client_cls(user_agent, limiter=rate_limiter, max_attempts=max_attempts)
 
     forms_list = parse_str_list(getattr(args, "forms", None))
     acc_raw = getattr(args, "acceptance_upper", None)
@@ -83,7 +95,21 @@ def run_fetch_adr_ratios(
 
     quiet = getattr(args, "quiet", False)
     scope_desc = f"{len(ciks)} CIK(s)" if ciks is not None else "all FPI CIKs in submissions.zip"
-    log_progress(f"fetching SEC 20-F ADR ratios for {scope_desc} at <= {max_rps:g} rps...", quiet)
+    if offline:
+        log_progress(
+            f"replaying SEC 20-F ADR ratios offline from snapshots/cache for {scope_desc}...",
+            quiet,
+        )
+    elif snapshot_store is not None and replay_snapshots:
+        log_progress(
+            f"fetching SEC 20-F ADR ratios for {scope_desc} "
+            f"(replaying local snapshots, HTTP <= {max_rps:g} rps)...",
+            quiet,
+        )
+    else:
+        log_progress(
+            f"fetching SEC 20-F ADR ratios for {scope_desc} at <= {max_rps:g} rps...", quiet
+        )
     manifest = build_adr_ratios_dataset(
         sub_zip,
         output_dir,
@@ -97,6 +123,8 @@ def run_fetch_adr_ratios(
         acceptance_upper=acc_upper,
         cache_dir=cache_dir,
         snapshot_store=snapshot_store,
+        replay_snapshots=replay_snapshots,
+        offline=offline,
         rate_limiter=rate_limiter,
         max_document_bytes=_MAX_ADR_DOCUMENT_BYTES if max_doc_raw is None else int(max_doc_raw),
         max_entry_bytes=DEFAULT_MAX_ZIP_ENTRY_BYTES if max_entry is None else int(max_entry),

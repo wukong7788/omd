@@ -22,10 +22,10 @@ def test_replay_payload_limit_is_exact_and_default_is_compatible(tmp_path: Path)
         store.replay(ref, max_payload_bytes=-1)
 
 
-@pytest.mark.parametrize("observation_replay", [False, True])
+@pytest.mark.parametrize("replay_mode", ["ref", "observation", "latest"])
 @pytest.mark.parametrize("limit", [0, 3, 4, 5])
 def test_every_payload_read_is_bounded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation_replay: bool, limit: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay_mode: str, limit: int
 ) -> None:
     store = SnapshotStore(tmp_path)
     spec = RequestSpec("test", "payload", {})
@@ -57,8 +57,10 @@ def test_every_payload_read_is_bounded(
     monkeypatch.setattr(Path, "open", guarded_open)
 
     def replay() -> Any:
-        if observation_replay:
+        if replay_mode == "observation":
             return store.replay_observation(observation, max_payload_bytes=limit)
+        if replay_mode == "latest":
+            return store.replay_latest(spec, max_payload_bytes=limit)
         return store.replay(ref, max_payload_bytes=limit)
 
     if limit < 4:
@@ -77,3 +79,5 @@ def test_invalid_limits_are_rejected_for_observation_replay(tmp_path: Path, limi
     )
     with pytest.raises(ValueError, match="invalid payload limit"):
         store.replay_observation(observation, max_payload_bytes=limit)
+    with pytest.raises(ValueError, match="invalid payload limit"):
+        store.replay_latest(RequestSpec("test", "payload", {}), max_payload_bytes=limit)

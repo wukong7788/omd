@@ -92,7 +92,7 @@ def _validate_utc(val: datetime | None, name: str) -> datetime | None:
 
 def fetch_sec_adr_ratios_from_submissions_zip(
     submissions_zip: str | Path,
-    http_client: SecHttpClient,
+    http_client: SecHttpClient | None = None,
     *,
     ciks: Iterable[str | int] | None = None,
     all_fpi: bool = False,
@@ -103,6 +103,8 @@ def fetch_sec_adr_ratios_from_submissions_zip(
     acceptance_upper: datetime | None = None,
     cache_dir: str | Path | None = None,
     snapshot_store: SnapshotStore | None = None,
+    replay_snapshots: bool = True,
+    offline: bool = False,
     rate_limiter: SecRateLimiter | None = None,
     max_document_bytes: int = _MAX_ADR_DOCUMENT_BYTES,
     max_entry_bytes: int = DEFAULT_MAX_ZIP_ENTRY_BYTES,
@@ -115,10 +117,20 @@ def fetch_sec_adr_ratios_from_submissions_zip(
     sub_path = Path(submissions_zip)
     if not sub_path.is_file():
         raise FileNotFoundError(f"submissions zip not found: {sub_path.name}")
-    if not isinstance(http_client, SecHttpClient):
+    if type(replay_snapshots) is not bool:
+        raise TypeError("replay_snapshots must be a bool")
+    if type(offline) is not bool:
+        raise TypeError("offline must be a bool")
+    if offline and not replay_snapshots:
+        raise ValueError("replay_snapshots cannot be False in offline mode")
+    if http_client is not None and not isinstance(http_client, SecHttpClient):
         raise TypeError("http_client must be a SecHttpClient")
+    if not offline and http_client is None:
+        raise ValueError("http_client is required unless offline=True")
     if snapshot_store is not None and not isinstance(snapshot_store, SnapshotStore):
         raise TypeError("snapshot_store must be a SnapshotStore or None")
+    if offline and snapshot_store is None and cache_dir is None:
+        raise ValueError("offline mode requires snapshot_store or cache_dir")
     if rate_limiter is not None and not isinstance(rate_limiter, SecRateLimiter):
         raise TypeError("rate_limiter must be a SecRateLimiter or None")
     if type(all_fpi) is not bool:
@@ -150,7 +162,8 @@ def fetch_sec_adr_ratios_from_submissions_zip(
     ua = getattr(http_client, "_ua", None)
     sensitive: tuple[str, ...] = (ua,) if isinstance(ua, str) and ua else ()
     http_shares_limiter = (
-        rate_limiter is not None
+        http_client is not None
+        and rate_limiter is not None
         and type(http_client) is SecHttpClient
         and getattr(http_client, "_limiter", None) is rate_limiter
     )
@@ -221,6 +234,8 @@ def fetch_sec_adr_ratios_from_submissions_zip(
                         max_document_bytes=max_document_bytes,
                         sensitive_values=sensitive,
                         utc_now=utc_now,
+                        replay_snapshots=replay_snapshots,
+                        offline=offline,
                     )
                     cik_records.append(rec)
                     records.append(rec)
@@ -253,7 +268,7 @@ def fetch_sec_adr_ratios_from_submissions_zip(
 def build_adr_ratios_dataset(
     submissions_zip: str | Path,
     output_dir: str | Path,
-    http_client: SecHttpClient,
+    http_client: SecHttpClient | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """One-shot fetch, immutable Parquet write, and validation for SEC ADR ratios."""
