@@ -131,3 +131,47 @@ rclone lsjson r2:example-private-bucket/omd/yfinance/r10a0/commits \
 采集前的历史预期仍然缺失。
 
 [rclone S3 服务器时间说明](https://rclone.org/s3/#avoiding-head-requests-to-read-modification-time)
+
+---
+
+## Massive 并行方案（方案 A：存量底表 + $0 档增量，无需 R2 中转）
+
+用于与现有 `yfinance` 任务在同一台 OpenWrt Docker 上**并行运行观察**，默认将结果原子发布到本地挂载目录 `/output`（`PUBLISH_MODE=local`），无需经 Cloudflare R2 中转；后续迁至服务器时可直接沿用同一容器与入口。
+
+### 1. 构建镜像（与老方案共用同一镜像）
+
+```sh
+docker buildx build --platform linux/amd64 --load \
+  -f deploy/r10a0/Dockerfile -t us-sync-tool:local .
+```
+
+### 2. 初始化 OpenWrt 任务目录
+
+将 `deploy/r10a0/run-openwrt-massive.sh` 和 `deploy/r10a0/.env.massive.example` 拷贝到路由器独立目录（例如 `/mnt/data/us-dual-massive-sync`），并放入一次性的存量历史底表（来自现有 `us_dual` 最新快照的 `daily_bars.parquet` 与 `corporate_actions.parquet`）：
+
+```sh
+cd /mnt/data/us-dual-massive-sync
+mkdir -p state output baseline
+chown 65532:65532 state output
+chmod 700 state
+chmod 755 output baseline
+# 将现有 us_dual 的 daily_bars.parquet 与 corporate_actions.parquet 放入 ./baseline/
+(umask 077; cp .env.massive.example .env)
+vi .env   # 填入 MASSIVE_API_KEY 与飞书配置
+sh ./run-openwrt-massive.sh /mnt/data/us-dual-massive-sync
+```
+
+### 3. 并行 Cron 调度（与老方案错峰，避开 `:00` / `:30` 飞书高峰）
+
+Massive $0 档限速 `5 req/min`，16 只 ETF 增量窗口（默认重叠 30 天）单次约 3 分钟；建议排在老 `yfinance` 任务后错峰 5～15 分钟运行，且**不要安排在整点 `:00` 或半点 `:30`**（避免飞书通知丢失/限流）：
+
+```cron
+37 9,10 * * 2-6 sh /mnt/data/us-dual-massive-sync/run-openwrt-massive.sh /mnt/data/us-dual-massive-sync 2>&1 | logger -t us-dual-massive
+55 10 * * 2-6 sh /mnt/data/us-dual-massive-sync/run-openwrt-massive.sh /mnt/data/us-dual-massive-sync 2>&1 | logger -t us-dual-massive
+```
+
+### 4. 核心参数与门禁说明
+
+- `PUBLISH_MODE=local`（默认）：原子写入 `/output/{latest.json, commits/, releases/}`，不依赖 R2；若并行期间也想上传至独立 R2 测试前缀，可改为 `PUBLISH_MODE=r2` 并补充 `R2_*` 配置（注意严禁与老方案共用同一 `R2_PREFIX`）。
+- `MASSIVE_RPM=5`（默认）：启用 $0 档滑动窗口限速；升级付费档后可设为 `none`。
+- `MASSIVE_OVERLAP_DAYS=30` / `MASSIVE_OVERLAP_MAX_REL_DIFF=0.005`：每次向后重叠校验 30 天（若基线之后发生新拆股会自动先对底表做拆股缩放，再校验重叠区收盘价偏差 `<= 0.5%`），全曲线从最新交易日向后重算 `adj_close`，并将成交量显式 `round` 为 `int64` 对齐 `BAR_SCHEMA`。

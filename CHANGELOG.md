@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.11.0 — 2026-12-10
+
+### Added
+
+- Add zero-extra stdlib Massive (formerly Polygon.io) US equity/ETF market data
+  provider (`ohmydata.providers.massive`, documented in
+  `docs/providers/massive.md`):
+  - `MassiveClient`, `MASSIVE_CAPABILITIES`, `FREE_TIER_RATE_LIMIT`
+    (`MassiveRateLimitPolicy(max_requests=5, window_seconds=61.0)` via
+    thread-safe `SlidingWindowRateLimiter`), `fetch_daily_bars`,
+    `fetch_grouped_daily_bars`, `fetch_dividends`, and `fetch_splits` with
+    explicit `Authorization: Bearer` injection, HTTPS same-host redirect and
+    `next_url` cycle/origin guards, `Retry-After`-aware `RetryPolicy`, secret
+    redaction, and `FetchProvenance` receipts.
+  - Explicit `MassiveAdjustmentMode` (`UNADJUSTED`, `SPLIT_ADJUSTED`,
+    `TOTAL_RETURN`), `MassiveBatchPolicy` (`STRICT`, `ALLOW_PARTIAL`), and
+    `MassiveEmptyPolicy`, plus public CRSP/Yahoo-style backward dividend
+    adjustment helper `compute_backward_adj_close` (summing same-ex-date
+    distributions, preserving native `float` volumes, and parsing `/v2/aggs`
+    timestamps as UTC calendar dates so `02:00 UTC` delayed sessions align to
+    the US trading date).
+- Add parallel OpenWrt Docker / server Scheme-A Massive sync deployment under
+  `deploy/r10a0/` (`sync_massive.py`, `stitching.py`, `local_delivery.py`,
+  `run-openwrt-massive.sh`, `.env.massive.example`, updated `Dockerfile` and
+  `deploy/r10a0/README.md`) supporting atomic local directory publication
+  (`LocalPublisher`, `PUBLISH_MODE=local`) or isolated R2 (`MassiveR2`),
+  overlap parity gates, post-baseline split retro-scaling, full-curve
+  `adj_close` recomputation, and `[Massive试验]` Feishu notifications without
+  altering existing `yfinance` defaults.
+
 ## 0.10.2 — 2026-12-07
 
 ### Added
