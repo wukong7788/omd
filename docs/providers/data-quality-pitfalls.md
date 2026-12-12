@@ -174,3 +174,29 @@ or backtests US EOD market data must complete this checklist:
    `docs/providers/data-quality-pitfalls.md` in the consumer repository's
    `AGENTS.md` / `RULES.md`, and run the global `market-data-audit` skill when
    onboarding a new provider or expanding the asset universe.
+
+## 4. SEC DERA Form 4 & Form 13F Bulk ZIP Pitfalls (`2006q1+`, `2013q2+`)
+
+1. **SEC host path migration (`/files/structureddata/` vs `/files/datastandardsinnovation/`)**
+   - Unlike Form N-PORT (`/files/dera/data/...`), Form 3/4/5 and Form 13F Bulk ZIPs return `404` under `/files/dera/data/`.
+   - Archives through `2026q1` (Form 3/4/5) and `01mar2026-31may2026` (Form 13F) live under `/files/structureddata/data/`, while `2026q2+` and `01jun2026-31aug2026+` live under `/files/datastandardsinnovation/data/`.
+   - **Rule**: Keep both URLs ordered by period cutoff with `404`-only fallback so moved or backfilled archives resolve deterministically.
+
+2. **Date-only PIT availability (no `ACCEPTANCE_DATETIME`)**
+   - Neither DERA Form 3/4/5 `SUBMISSION.tsv` nor Form 13F `SUBMISSION.tsv` includes EDGAR `ACCEPTANCE_DATETIME` (intraday timestamp).
+   - **Rule**: `accepted_at` must remain `null` with quality flag `ACCEPTANCE_TIME_MISSING`. Reject `accepted-at-plus-lag`; permit only `observation-only` (`availability_anchor = provider_first_observed_at`) or explicit caller `filing-date-plus-lag` (`DATE_ONLY_DISCLOSURE`, `PIT_INFERRED`). Never synthesize `00:00:00` or `16:00:00` as an acceptance timestamp.
+
+3. **Form 13F `VALUE` unit switch (`2023-01-03`, keyed by `FILING_DATE`)**
+   - SEC switched Form 13F `INFOTABLE.VALUE` and `SUMMARYPAGE.TABLEVALUETOTAL` from thousands of dollars (`USD_THOUSANDS`, scale `1000`) to whole dollars (`USD_DOLLARS`, scale `1`) for filings submitted **on or after `2023-01-03`**.
+   - Critically, this switch follows `FILING_DATE`, **not** `PERIODOFREPORT` (a late historical amendment with `PERIODOFREPORT=2001-09-30` filed in `2026` reports whole dollars). Single-archive transitions like `2023q1` can therefore contain mixed units across `02-JAN-2023` and `03-JAN-2023`.
+   - **Rule**: Always preserve raw numeric values (`value`, `value_native`, `table_value_total`, `table_value_total_native`) with row-level `value_unit` (`USD_THOUSANDS` / `USD_DOLLARS`) and `value_scale_to_usd` (`1000` / `1`), flag `MIXED_VALUE_UNITS_IN_ARCHIVE` when both appear in one period, and never silently rescale in OMD.
+
+4. **Form 13F `2024+` archive naming & `RESTATEMENT` vs `NEW HOLDINGS` / `13F-NT`**
+   - Beginning in 2024, SEC discontinued `YYYYqN_form13f.zip` after `2023q4` and publishes filing-window archives (`01jan2024-29feb2024`, then quarterly offset windows `mar-may`, `jun-aug`, `sep-nov`, `dec-feb` — five archives in 2024).
+   - `13F-HR/A` amendments carry `AMENDMENTTYPE` = `RESTATEMENT` (replaces prior holdings for that manager & period) vs `NEW HOLDINGS` (adds omitted positions). Preserve both without merging; consumers implement point-in-time consolidation.
+   - `13F-NT` / `13F-NT/A` notice filings legitimately have no `SUMMARYPAGE` or `INFOTABLE` rows, and real SEC archives contain occasional mismatches between `SUBMISSIONTYPE` (`13F-HR`) and `COVERPAGE.ISAMENDMENT` (`Y`) — preserve both columns and emit `AMENDMENT_HEADER_COVER_MISMATCH`.
+
+5. **Form 4 (`form345`) actual TSV divergences vs SEC PDF**
+   - `REPORTINGOWNER.tsv` provides `RPTOWNER_RELATIONSHIP` / `RPTOWNER_TITLE` / `RPTOWNER_TXT` rather than separate `ISDIRECTOR`/`ISOFFICER` columns; historical rows contain uncomma-delimited concatenations such as `OfficerOther` and `TenPercentOwnerOther`, plus empty strings (`null` roles).
+   - `SUBMISSION.tsv` column is plural `FORM3_HOLDINGS_REPORTED`, and `AFF10B5ONE` exists only in 2023+ archives (`null` prior to 2023). `DERIV_TRANS.tsv` spells `EXCERCISE_DATE` while `DERIV_HOLDING.tsv` spells `EXERCISE_DATE`.
+   - Missing optional numeric fields (`TRANS_PRICEPERSHARE`, `SHRS_OWND_FOLWNG_TRANS`, `VALU_OWND_FOLWNG_TRANS`, `CONV_EXERCISE_PRICE`) frequently occur on RSUs, awards, gifts, and tax withholdings and must stay `null`, never coerced to `0`. Zeroes in source stay `Decimal("0")`. Both Form 4 and Form 13F contain unpadded 6–8 digit CIKs in historical periods that OMD zero-pads to 10 ASCII digits.

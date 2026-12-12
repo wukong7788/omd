@@ -7,8 +7,9 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+from ._cli_config import load_cli_config
 from .batch import (
     Quarter,
     SecEquityEtfUniverse,
@@ -40,73 +41,6 @@ def _make_download_progress(prefix: str, quiet: bool) -> Callable[[str, int], No
                 _log_progress(f"{prefix}: downloaded {mb} MB...", quiet)
 
     return _download_progress
-
-
-def _parse_simple_yaml(text: str) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if ":" not in line:
-            raise ValueError(f"invalid config line: {line}")
-        key, val = line.split(":", 1)
-        key = key.strip()
-        val = val.strip()
-        if " #" in val:
-            val = val.split(" #", 1)[0].strip()
-        if (val.startswith('"') and val.endswith('"')) or (
-            val.startswith("'") and val.endswith("'")
-        ):
-            val = val[1:-1]
-        elif val.lower() == "true":
-            val = True
-        elif val.lower() == "false":
-            val = False
-        elif val.lower() in ("null", "~"):
-            val = None
-        elif val.isdigit() or (val.startswith("-") and val[1:].isdigit()):
-            val = int(val)
-        result[key] = val
-    return result
-
-
-def load_cli_config(path: str | Path) -> dict[str, Any]:
-    p = Path(path)
-    if not p.is_file():
-        raise ValueError(f"config file not found: {path}")
-    text = p.read_text(encoding="utf-8")
-    ext = p.suffix.lower()
-    data: Any = None
-    if ext == ".json":
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON config: {exc}") from exc
-    elif ext in (".toml",):
-        try:
-            import tomllib
-
-            data = tomllib.loads(text)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"invalid TOML config: {exc}") from exc
-    elif ext in (".yaml", ".yml"):
-        try:
-            yaml = __import__("yaml")
-            data = yaml.safe_load(text)
-        except ImportError:
-            data = _parse_simple_yaml(text)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"invalid YAML config: {exc}") from exc
-    else:
-        try:
-            data = json.loads(text)
-        except (json.JSONDecodeError, ValueError):
-            data = _parse_simple_yaml(text)
-    if not isinstance(data, dict):
-        raise ValueError("config file must contain a key-value mapping")  # noqa: TRY004
-    mapping = cast(dict[object, object], data)
-    return {str(k).replace("-", "_"): v for k, v in mapping.items()}
 
 
 def add_nport_commands(subparsers: Any) -> None:
@@ -151,14 +85,18 @@ def add_nport_commands(subparsers: Any) -> None:
     p_qual.add_argument("--json", action="store_true")
     p_qual.add_argument("--quiet", action="store_true")
 
+    from ._cli_dera import add_dera_commands
     from ._cli_financials import add_financials_commands
 
     add_financials_commands(sec)
+    add_dera_commands(sec)
 
 
 def run(args: Any) -> int:
     if getattr(args, "sec_command", None) == "financials":
         return run_financials(args)
+    if getattr(args, "sec_command", None) in {"form4", "form13f"}:
+        return run_dera(args)
     if getattr(args, "config", None):
         cfg = load_cli_config(args.config)
         for key, val in cfg.items():
@@ -456,4 +394,15 @@ def run_financials(args: Any) -> int:
         http_client_cls=SecHttpClient,
         log_progress=_log_progress,
         validate_policy=_validate_policy,
+    )
+
+
+def run_dera(args: Any) -> int:
+    from ._cli_dera import run_dera as _run_dera
+
+    return _run_dera(
+        args,
+        load_config=load_cli_config,
+        http_client_cls=SecHttpClient,
+        log_progress=_log_progress,
     )

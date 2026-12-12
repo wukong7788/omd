@@ -537,6 +537,22 @@ artifacts or output. Universe classification is caller-reviewed; the intended
 equity-ETF research universe excludes GLD, bond ETFs, and money-market/currency
 ETFs.
 
+### SEC DERA Form 4 & Form 13F Bulk ZIP CLI (`2006q1+`, `2013q2+`)
+
+`omd sec form4` and `omd sec form13f` extend `ohmydata[sec-cli]` with offline-replayable SEC DERA Bulk ZIP pipelines for insider transactions (`sec-form4-insider-v1`) and institutional 13F holdings (`sec-form13f-holdings-v1`):
+
+```bash
+uv sync --extra sec-cli
+
+uv run omd sec form4 sync --quarters 2022q1:2026q3 --root artifacts/sec-form4 \
+  --user-agent-file /path/to/private-sec-contact.txt
+uv run omd sec form13f sync --quarters 2018q1:2019q4 --root artifacts/sec-13f \
+  --user-agent-file /path/to/private-sec-contact.txt --availability-policy filing-date-plus-lag --lag-days 1
+uv run omd sec form13f validate --quarters 2018q1:2019q4 --root artifacts/sec-13f
+```
+
+See [SEC DERA Form 4 & Form 13F documentation](docs/providers/sec-dera-form4-form13f.md) and [data quality pitfalls](docs/providers/data-quality-pitfalls.md) for date-only PIT semantics (`accepted_at = null`), 2024+ Form 13F window archives, and the `2023-01-03` Form 13F `VALUE` unit switch (`USD_THOUSANDS` -> `USD_DOLLARS`).
+
 ### SEC Company Financials (10-K/10-Q/20-F/40-F/6-K PIT, Incremental Sync & Bulk ZIP)
 
 The `sec-financials` extra wraps `edgartools` with strict credential injection,

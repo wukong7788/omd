@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.12.0 — 2026-12-12
+
+### Added
+
+- Add SEC DERA Form 3/4/5 insider transactions (`2006q1+`) and Form 13F
+  institutional holdings (`2013q2+`) bulk ZIP ingestion under
+  `ohmydata.providers.sec` (`form4` / `form13f` modules, documented in
+  `docs/providers/sec-dera-form4-form13f.md`):
+  - `Form4Quarter`, `SecForm4QuarterRequest`, `extract_form4_from_zip_bytes`,
+    `SecForm4Batch`, `parse_rptowner_relationship`, and six normalized Parquet
+    tables (`sec-form4-insider-v1`: `submissions`, `reporting_owners`,
+    `nonderiv_transactions`, `nonderiv_holdings`, `deriv_transactions`,
+    `deriv_holdings`) handling `RPTOWNER_RELATIONSHIP` missing-comma concatenations,
+    optional `AFF10B5ONE` (`2023+`), `EXCERCISE_DATE` column spelling,
+    unpadded CIKs, and null-preserving missing prices/quantities.
+  - `Form13fPeriod`, `SecForm13fPeriodRequest`, `extract_form13f_from_zip_bytes`,
+    `SecForm13fBatch`, `classify_form13f_value_unit`, and three normalized
+    Parquet tables (`sec-form13f-holdings-v1`: `submissions`, `holdings`,
+    `other_managers`) covering both `2013q2..2023q4` quarterly ZIPs and `2024+`
+    filing-window archives (`01jan2024-29feb2024` onward), `RESTATEMENT` vs
+    `NEW HOLDINGS`, `13F-NT` notices, and explicit `FILING_DATE >= 2023-01-03`
+    `VALUE` unit tagging (`USD_THOUSANDS` vs `USD_DOLLARS`, without silent
+    rescaling).
+  - Shared bounded ZIP/TSV safety and replay primitives (`_dera_common`,
+    `_dera_parse`, `_dera_parquet`, `_dera_catalog`) with HTTP `404`-only
+    fallback across `/files/structureddata/` and
+    `/files/datastandardsinnovation/`, `BulkZipSecurityError`/`BulkZipBombError`
+    guards, `SnapshotStore` immutable replay (`--offline`), date-only PIT
+    availability metadata (`accepted_at = null`, rejecting
+    `accepted-at-plus-lag`), and explicit `SYNCED`/`EMPTY`/`MISSING`/
+    `TRANSIENT_FAILURE`/`PERMANENT_FAILURE` outcomes.
+  - Batch CLI subcommands `omd sec form4 {plan,fetch,build,sync,validate}` and
+    `omd sec form13f {plan,fetch,build,sync,validate}` supporting `--config`,
+    `--user-agent-file`/`--user-agent-stdin`, `--ciks`/`--universe-ciks`,
+    `--max-rps`, `--empty-policy`, and output limits.
+- Update `docs/providers/data-quality-pitfalls.md` and `README.md` with SEC
+  DERA Form 4 and Form 13F schemas, PIT rules, and `2023-01-03` unit switch
+  guidance, plus plan record `docs/plans/sec-dera-form4-form13f-v1.md`.
+
+### Changed
+
+- Extract shared SEC CLI YAML/JSON/TOML configuration loader into
+  `ohmydata.providers.sec._cli_config` to keep `cli.py` modular alongside the
+  new DERA commands without altering existing `omd sec nport` or
+  `omd sec financials` behavior.
+
 ## 0.11.0 — 2026-12-10
 
 ### Added
